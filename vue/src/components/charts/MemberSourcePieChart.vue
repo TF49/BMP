@@ -83,14 +83,14 @@ const getChartOption = () => {
   const colors = themeColors.value
   const colorList = SOURCE_CHART_COLORS
   const total = sourceData.value.reduce((sum, d) => sum + d.value, 0)
-  const hasData = sourceData.value.length > 0
+  const hasData = sourceData.value.length > 0 && total > 0
   return {
-    graphic: !hasData ? {
+    graphic: hasData ? [] : [{
       type: 'text',
       left: 'center',
       top: 'middle',
       style: { text: loading.value ? '加载中...' : '暂无数据', fill: colors.textSecondary, fontSize: 14 }
-    } : undefined,
+    }],
     tooltip: {
       trigger: 'item',
       backgroundColor: 'rgba(255,255,255,0.98)',
@@ -116,19 +116,20 @@ const getChartOption = () => {
     },
     legend: {
       orient: 'vertical',
-      right: 0,
+      right: '4%',
       top: 'center',
+      itemGap: 10,
       textStyle: {
         color: colors.textSecondary,
-        fontSize: 11
+        fontSize: 12
       }
     },
     series: [
       {
         name: '会员来源',
         type: 'pie',
-        radius: ['45%', '70%'],
-        center: ['40%', '50%'],
+        radius: ['42%', '68%'],
+        center: ['36%', '50%'],
         avoidLabelOverlap: true,
         label: {
           show: true,
@@ -179,7 +180,9 @@ const resizeChart = () => {
 
 const updateChart = () => {
   if (chartInstance) {
-    chartInstance.setOption(getChartOption())
+    const option = getChartOption()
+    const hasData = sourceData.value.length > 0 && sourceData.value.some(d => d.value > 0)
+    chartInstance.setOption(option, hasData ? { replaceMerge: ['graphic'] } : undefined)
   }
 }
 
@@ -207,6 +210,7 @@ onUnmounted(() => {
   flex-direction: column;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
   transition: all 0.3s ease;
+  height: 100%;
 }
 
 .chart-card:hover {
@@ -269,16 +273,22 @@ onUnmounted(() => {
 
 .chart-body {
   padding-top: 4px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .chart-container {
   width: 100%;
-  height: 220px;
+  height: 100%;
+  min-height: 250px;
+  flex: 1;
 }
 
 @media (max-width: 768px) {
   .chart-container {
-    height: 200px;
+    min-height: 220px;
   }
 }
 </style>

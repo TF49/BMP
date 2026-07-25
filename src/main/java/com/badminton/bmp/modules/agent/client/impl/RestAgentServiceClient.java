@@ -47,6 +47,10 @@ public class RestAgentServiceClient implements AgentServiceClient {
         this.signer = signer;
         this.circuitBreaker = circuitBreaker;
         java.net.http.HttpClient httpClient = java.net.http.HttpClient.newBuilder()
+                // 强制 HTTP/1.1：JDK HttpClient 默认 HTTP/2，对明文服务会发起 h2c 升级
+                // （Upgrade: h2c + HTTP2-Settings），并在协商完成前挂起 chunked 请求体；
+                // uvicorn 仅支持 HTTP/1.1 且忽略升级，导致请求体丢失、FastAPI 报“body 缺失”而返回 400。
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
                 .connectTimeout(java.time.Duration.ofMillis(properties.getConnectTimeoutMs()))
                 .build();
         org.springframework.http.client.JdkClientHttpRequestFactory factory =

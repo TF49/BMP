@@ -43,3 +43,6 @@ class Agent(Protocol):
     ) -> AgentResult: ...
 
     async def delete_thread(self, thread_id: str) -> None: ...
+    # process_stream 是可选扩展点，不列入 Protocol，
+    # 调用方通过 hasattr(agent, "process_stream") 做运行时检测。
+

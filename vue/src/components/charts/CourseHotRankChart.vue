@@ -9,8 +9,11 @@
           </svg>
         </div>
         <div class="chart-title-content">
-          <h3 class="chart-title">课程热度排行榜</h3>
-          <span class="chart-subtitle">按报名人数排序的热门课程</span>
+          <div class="title-row">
+            <h3 class="chart-title">课程热度排行榜</h3>
+            <span class="rank-tag">累计报名</span>
+          </div>
+          <span class="chart-subtitle">按各课程历史累计报名人数汇总排序</span>
         </div>
       </div>
     </div>
@@ -90,7 +93,6 @@ const getChartOption = () => {
   const hasData = categories.length > 0
 
   return {
-    // 有数据时显式清空 graphic，避免上次的「暂无数据」文案残留在图表上
     graphic: hasData ? [] : [{
       type: 'text',
       left: 'center',
@@ -116,7 +118,7 @@ const getChartOption = () => {
         return `
           <div style="margin-bottom:6px;font-weight:600;color:${colors.textPrimary};">${course.name || '—'}</div>
           <div style="font-size:12px;color:${colors.textSecondary};display:flex;justify-content:space-between;gap:12px;">
-            <span>报名人数</span>
+            <span>累计报名人数</span>
             <span style="font-weight:600;color:${colors.textPrimary};">${course.signupCount ?? 0} 人</span>
           </div>
           <div style="margin-top:4px;font-size:12px;color:${colors.textSecondary};display:flex;justify-content:space-between;gap:12px;">
@@ -127,9 +129,9 @@ const getChartOption = () => {
       }
     },
     grid: {
-      left: '2%',
-      right: '2%',
-      bottom: '2%',
+      left: '3%',
+      right: '8%',
+      bottom: '4%',
       top: '4%',
       containLabel: true
     },
@@ -163,7 +165,7 @@ const getChartOption = () => {
         name: '报名人数',
         type: 'bar',
         data: values,
-        barWidth: 12,
+        barWidth: 14,
         itemStyle: {
           borderRadius: [0, 8, 8, 0],
           color: new echarts.graphic.LinearGradient(1, 0, 0, 0, [
@@ -202,7 +204,6 @@ const resizeChart = () => {
 const updateChart = () => {
   if (chartInstance) {
     const option = getChartOption()
-    // 有数据时替换 graphic，避免「暂无数据」残留
     const hasData = (option.series?.[0]?.data?.length ?? 0) > 0
     chartInstance.setOption(option, hasData ? { replaceMerge: ['graphic'] } : undefined)
   }
@@ -232,6 +233,7 @@ onUnmounted(() => {
   flex-direction: column;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
   transition: all 0.3s ease;
+  height: 100%;
 }
 
 .chart-card:hover {
@@ -251,6 +253,21 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rank-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.1);
+  color: var(--color-primary, #3B82F6);
+  font-weight: 500;
 }
 
 .chart-icon {
@@ -295,17 +312,24 @@ onUnmounted(() => {
 
 .chart-body {
   padding-top: 4px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .chart-container {
   width: 100%;
-  height: 240px;
+  height: 100%;
+  min-height: 260px;
+  flex: 1;
 }
 
 @media (max-width: 768px) {
   .chart-container {
-    height: 220px;
+    min-height: 240px;
   }
 }
 </style>
+
 

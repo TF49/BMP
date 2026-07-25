@@ -30,7 +30,7 @@ public class AgentProperties {
 
     /** 调用 FastAPI 的读取超时（毫秒）。 */
     @Min(100)
-    @Max(120000)
+    @Max(300000)
     private int readTimeoutMs = 30000;
 
     /**

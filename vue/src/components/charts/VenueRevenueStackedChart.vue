@@ -150,9 +150,9 @@ const getChartOption = () => {
       }
     },
     grid: {
-      left: '4%',
+      left: '3%',
       right: '4%',
-      bottom: '20%',
+      bottom: '16%',
       top: '10%',
       containLabel: true
     },
@@ -163,7 +163,8 @@ const getChartOption = () => {
       axisTick: { show: false },
       axisLabel: {
         color: colors.textSecondary,
-        fontSize: 11
+        fontSize: 11,
+        interval: 0
       }
     },
     yAxis: {
@@ -188,7 +189,7 @@ const getChartOption = () => {
         type: 'bar',
         stack: 'total',
         data: courtData,
-        barWidth: 22,
+        barMaxWidth: 32,
         itemStyle: {
           borderRadius: [6, 6, 0, 0],
           color: colors.primary
@@ -199,7 +200,7 @@ const getChartOption = () => {
         type: 'bar',
         stack: 'total',
         data: courseData,
-        barWidth: 22,
+        barMaxWidth: 32,
         itemStyle: {
           color: colors.secondary
         }
@@ -209,7 +210,7 @@ const getChartOption = () => {
         type: 'bar',
         stack: 'total',
         data: tournamentData,
-        barWidth: 22,
+        barMaxWidth: 32,
         itemStyle: {
           color: colors.info
         }
@@ -219,7 +220,7 @@ const getChartOption = () => {
         type: 'bar',
         stack: 'total',
         data: otherData,
-        barWidth: 22,
+        barMaxWidth: 32,
         itemStyle: {
           color: colors.success
         }
@@ -271,7 +272,7 @@ onUnmounted(() => {
 <style scoped>
 .chart-empty {
   width: 100%;
-  min-height: 280px;
+  min-height: 250px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -290,6 +291,7 @@ onUnmounted(() => {
   flex-direction: column;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
   transition: all 0.3s ease;
+  height: 100%;
 }
 
 .chart-card:hover {
@@ -352,16 +354,22 @@ onUnmounted(() => {
 
 .chart-body {
   padding-top: 4px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .chart-container {
   width: 100%;
-  height: 230px;
+  height: 100%;
+  min-height: 250px;
+  flex: 1;
 }
 
 @media (max-width: 768px) {
   .chart-container {
-    height: 210px;
+    min-height: 220px;
   }
 }
 </style>

@@ -329,14 +329,20 @@
         </el-col>
       </el-row>
 
-      <!-- 新增：课程与教练分析（左右等高，减少空白） -->
-      <el-row :gutter="24" class="mb-24 charts-row-aligned charts-row-equal">
-        <el-col :xs="24" :lg="16">
-          <CourseHotRankChart class="chart-full-height chart-fill-col" />
+      <!-- 新增：课程分析（对称 12+12 布局，消除纵向堆叠拉伸造成的空白） -->
+      <el-row :gutter="24" class="mb-24 charts-row-aligned">
+        <el-col :xs="24" :lg="12">
+          <CourseHotRankChart class="chart-full-height" />
         </el-col>
-        <el-col :xs="24" :lg="8" class="chart-col-stack">
-          <CourseCapacityTrendChart class="chart-full-height chart-stack-item" />
-          <CoachScheduleWorkloadChart class="chart-full-height chart-stack-item" />
+        <el-col :xs="24" :lg="12">
+          <CourseCapacityTrendChart class="chart-full-height" />
+        </el-col>
+      </el-row>
+
+      <!-- 新增：教练排课与授课量 -->
+      <el-row :gutter="24" class="mb-24 charts-row-aligned">
+        <el-col :xs="24" :lg="24">
+          <CoachScheduleWorkloadChart class="chart-full-height" />
         </el-col>
       </el-row>
 

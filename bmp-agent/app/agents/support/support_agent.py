@@ -3,9 +3,11 @@
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 from app.agents.base import AgentMetadata, AgentResult
+from app.agents.sse_utils import sse_json
 from app.agents.support.prompts import INJECTION_KEYWORDS, SYSTEM_PROMPT
 from app.knowledge import KnowledgeRetriever, KnowledgeStore, SearchResult
 from app.llm.base import ChatModel
@@ -221,6 +223,51 @@ class SupportAgent:
         if self._checkpoint_store is not None:
             await self._checkpoint_store.delete(thread_id)
 
+    async def process_stream(
+        self,
+        session: Session,
+        message: str,
+        context_token: str | None = None,
+    ) -> AsyncIterator[str]:
+        """分阶段 SSE 推送客服处理结果。
+
+        事件格式（与 analytics_agent / booking_agent 保持一致）：
+          {"type": "progress", "content": "..."}   — 进度提示
+          {"type": "text",     "content": "..."}   — Markdown 文本块（按行）
+          {"type": "actions",  "actions": [...]}   — 动作数据
+          {"type": "done"}                         — 流结束标记
+        """
+        # ── 阶段 1：根据意图立即推送匹配的进度提示 ───────────────────────
+        # 注意：_is_security_violation / _detect_intent 为纯计算（无 I/O 副作用），
+        # process() 内部也会再次调用，属于刻意的重复：此处仅用于选择进度提示文案。
+        if self._is_security_violation(message):
+            yield sse_json({"type": "progress", "content": "🔒 正在进行安全检查…"})
+        else:
+            intent = self._detect_intent(message)
+            if intent == "handoff":
+                yield sse_json({"type": "progress", "content": "📞 正在为您转接人工客服…"})
+            elif intent in ("realtime_price", "realtime_status"):
+                yield sse_json({"type": "progress", "content": "📡 正在查询实时数据…"})
+            else:
+                yield sse_json({"type": "progress", "content": "🔍 正在搜索知识库…"})
+
+        # ── 阶段 2：复用 process() 获取完整结果 ───────────────────────────────
+        try:
+            result = await self.process(session, message, context_token=context_token)
+        except Exception as exc:
+            logger.error("support process_stream failed", exc_info=exc)
+            yield sse_json({"type": "text", "content": "⚠️ 客服服务暂时不可用，请稍后重试。"})
+            yield sse_json({"type": "done", "response_type": "text"})
+            return
+
+        # ── 阶段 3：按行推送文本，最后推送动作与流结束 ───────────────────
+        for line in result.response.splitlines(keepends=True):
+            if line.strip():
+                yield sse_json({"type": "text", "content": line})
+        if result.actions:
+            yield sse_json({"type": "actions", "actions": result.actions})
+        yield sse_json({"type": "done", "response_type": result.type})
+
     def _is_security_violation(self, message: str) -> bool:
         lower_msg = message.lower()
         for kw in INJECTION_KEYWORDS:
@@ -252,3 +299,4 @@ class SupportAgent:
             return "realtime_status"
         # 默认 RAG 知识问答
         return "knowledge_qa"
+

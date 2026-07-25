@@ -87,3 +87,7 @@ class MockAgent:
                 turn=turn,
             ),
         )
+
+    # process_stream 刻意不实现：MockAgent 仅供集成测试和冒烟测试使用，
+    # 依赖 routes.py 的降级路径（调用 process() 后格式化为 SSE）即可，
+    # 无需真正的流式推送逻辑。

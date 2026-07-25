@@ -23,6 +23,9 @@ class AppSettings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "your_model_name"
+    # 部分兼容 /v1/responses 的第三方网关会拦截官方 SDK 默认 User-Agent（返回 403），
+    # 通过该配置覆盖 User-Agent 即可放行；对官方 OpenAI 端点同样安全。
+    openai_user_agent: str = "bmp-agent/1.0"
     llm_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
 
     database_url: str | None = None

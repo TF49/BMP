@@ -9,6 +9,7 @@
 
 import logging
 import re
+from collections.abc import AsyncIterator
 from datetime import date as date_cls, datetime, time as time_cls
 from typing import Any, TypedDict, cast
 
@@ -18,6 +19,7 @@ from langgraph.types import Command, interrupt
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.base import AgentMetadata, AgentResult
+from app.agents.sse_utils import sse_json
 from app.llm.base import ChatModel
 from app.llm.schemas import ChatMessage
 from app.memory.checkpoint import AgentCheckpointStore, create_memory_checkpointer
@@ -186,6 +188,93 @@ class BookingAgent:
             )
 
         return await self._build_result(config, result_state)
+
+    async def process_stream(
+        self,
+        session: Session,
+        message: str,
+        context_token: str | None = None,
+    ) -> AsyncIterator[str]:
+        """分阶段 SSE 推送预订处理结果。
+
+        事件格式（与 analytics_agent 保持一致）：
+          {"type": "progress", "content": "..."}          — 进度提示
+          {"type": "text",     "content": "..."}          — Markdown 文本块（按行）
+          {"type": "confirmation", "content": "...",
+           "actions": [...]}                              — 报价确认请求
+          {"type": "actions",  "actions": [...]}          — 动作数据（非确认场景）
+          {"type": "done",     "response_type": "..."}    — 流结束标记
+        """
+        config = RunnableConfig(configurable={"thread_id": session.thread_id})
+        trace_id = get_trace_id()
+        token = context_token or ""
+
+        # aget_state 先于首次 yield，用于判断当前轮是"理解意图"还是"处理确认"
+        snapshot = await self._graph.aget_state(config)
+        awaiting_confirmation = bool(snapshot.next)
+
+        # ── 阶段 1：立即反馈，避免客户端空等 ────────────────────────────
+        if awaiting_confirmation:
+            yield sse_json({"type": "progress", "content": "✅ 正在处理您的确认指令…"})
+        else:
+            yield sse_json({"type": "progress", "content": "🏸 正在理解您的预约意图…"})
+
+        input_data: dict[str, Any] | Command
+        if awaiting_confirmation:
+            input_data = Command(
+                resume=message,
+                update={"context_token": token, "trace_id": trace_id, "message": message},
+            )
+        else:
+            input_data = {"message": message, "context_token": token, "trace_id": trace_id}
+
+        # ── 阶段 2：监听图内部事件，推送关键节点进度 ────────────────────
+        result_state: dict[str, Any] = {}
+        try:
+            async for event in self._graph.astream_events(input_data, config=config, version="v2"):
+                kind = event.get("event", "")
+                name = event.get("name", "")
+                if kind == "on_chain_start" and name == "quote_confirm":
+                    yield sse_json({"type": "progress", "content": "💰 正在获取报价信息…"})
+                elif kind == "on_chain_end" and name in ("extract", "quote_confirm"):
+                    output = event.get("data", {}).get("output")
+                    if isinstance(output, dict):
+                        result_state = output
+        except Exception as exc:
+            logger.error("booking process_stream astream_events failed", exc_info=exc)
+            yield sse_json({"type": "text", "content": "⚠️ 处理预约请求时发生错误，请稍后重试。"})
+            yield sse_json({"type": "done", "response_type": "text"})
+            return
+
+        # ── 阶段 3：构建最终结果并推送 ──────────────────────────────────
+        try:
+            result = await self._build_result(config, result_state)
+        except Exception as exc:
+            logger.error("booking process_stream build_result failed", exc_info=exc)
+            yield sse_json({"type": "text", "content": "⚠️ 构建预约结果时发生错误，请稍后重试。"})
+            yield sse_json({"type": "done", "response_type": "text"})
+            return
+
+        if result.type == "confirmation":
+            # 报价确认：一次性推送 confirmation 事件，由客户端渲染确认卡片
+            # references（报价单）已内嵌在 actions[0]["quote"] 中，无需单独推送
+            yield sse_json({
+                "type": "confirmation",
+                "content": result.response,
+                "actions": result.actions,
+            })
+        else:
+            # 普通文本回复：按行推送，营造打字机效果
+            for line in result.response.splitlines(keepends=True):
+                if line.strip():
+                    yield sse_json({"type": "text", "content": line})
+            if result.actions:
+                yield sse_json({"type": "actions", "actions": result.actions})
+            # P7: references（如已创建的预约单）需显式推送给客户端
+            if result.references:
+                yield sse_json({"type": "references", "references": result.references})
+
+        yield sse_json({"type": "done", "response_type": result.type})
 
     async def _build_result(
         self, config: RunnableConfig, result_state: dict[str, Any]
@@ -359,7 +448,7 @@ class BookingAgent:
         )
         if alternatives:
             alt_str = "\n".join(
-                f"- {alt['start_time']}-{alt['end_time']} ({alt['court_name'] or f'{alt['court_id']}号场地'})"
+                f"- {alt['start_time']}-{alt['end_time']} ({alt['court_name'] or str(alt['court_id']) + '号场地'})"
                 for alt in alternatives
             )
             msg = (
@@ -550,3 +639,4 @@ def _created_prompt(created: dict[str, Any]) -> str:
         f"已为您创建待支付预约：单号 {created.get('bookingNo')}，"
         f"金额 {created.get('totalAmount')} 元，请尽快前往支付。"
     )
+

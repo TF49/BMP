@@ -142,6 +142,47 @@ async def test_analytics_agent_generic_tool_error(
     assert "查询失败" in result.response
 
 
+@pytest.mark.asyncio
+async def test_analytics_agent_chitchat_handling(
+    mock_analytics_tool: AsyncMock, session_fixture: Session
+) -> None:
+    agent = AnalyticsAgent(analytics_tool=mock_analytics_tool)
+
+    # 1. 询问模型/问候
+    res_greet = await agent.process(session_fixture, "你好，你是什么模型", context_token="ctx")
+    assert res_greet.type == "text"
+    assert "羽毛球场馆经营分析助手" in res_greet.response
+    assert mock_analytics_tool.get_overview.call_count == 0
+
+    # 2. 无关问题
+    res_other = await agent.process(session_fixture, "今天天气怎么样", context_token="ctx")
+    assert res_other.type == "text"
+    assert "羽毛球场馆经营分析助手" in res_other.response
+    assert mock_analytics_tool.get_overview.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_analytics_agent_with_llm_model(
+    mock_analytics_tool: AsyncMock, session_fixture: Session
+) -> None:
+    from app.agents.analytics.analytics_agent import AnalyticsIntentResult
+    from app.llm.base import ChatModel
+
+    mock_llm = AsyncMock(spec=ChatModel)
+    mock_llm.generate_structured.return_value = AnalyticsIntentResult(
+        intent="chitchat",
+        chitchat_response="您好！我是AI经营分析助手，可以为您解答场馆经营指标。",
+    )
+
+    agent = AnalyticsAgent(analytics_tool=mock_analytics_tool, model=mock_llm)
+
+    res = await agent.process(session_fixture, "Hi，你能做什么", context_token="ctx")
+    assert res.type == "text"
+    assert "AI经营分析助手" in res.response
+    mock_llm.generate_structured.assert_called_once()
+    mock_analytics_tool.get_overview.assert_not_called()
+
+
 def test_evals_jsonl_validity() -> None:
     cases_path = Path(__file__).parent.parent / "evals" / "analytics" / "analytics_cases.jsonl"
     assert cases_path.exists()

@@ -107,17 +107,19 @@ const getChartOption = () => {
     colors.secondary,
     colors.info,
     colors.success,
-    colors.warning
+    colors.warning,
+    '#6366F1',
+    '#EC4899'
   ]
   const total = revenueData.value.reduce((sum, d) => sum + d.value, 0)
-  const hasData = revenueData.value.length > 0
+  const hasData = revenueData.value.length > 0 && total > 0
   return {
-    graphic: !hasData ? {
+    graphic: hasData ? [] : [{
       type: 'text',
       left: 'center',
       top: 'middle',
       style: { text: loading.value ? '加载中...' : '暂无数据', fill: colors.textSecondary, fontSize: 14 }
-    } : undefined,
+    }],
     tooltip: {
       trigger: 'item',
       backgroundColor: 'rgba(255,255,255,0.98)',
@@ -143,19 +145,20 @@ const getChartOption = () => {
     },
     legend: {
       orient: 'vertical',
-      right: 0,
+      right: '4%',
       top: 'center',
+      itemGap: 10,
       textStyle: {
         color: colors.textSecondary,
-        fontSize: 11
+        fontSize: 12
       }
     },
     series: [
       {
         name: '收入结构',
         type: 'pie',
-        radius: ['48%', '75%'],
-        center: ['42%', '52%'],
+        radius: ['42%', '68%'],
+        center: ['36%', '50%'],
         avoidLabelOverlap: true,
         label: {
           show: true,
@@ -207,7 +210,9 @@ const resizeChart = () => {
 
 const updateChart = () => {
   if (chartInstance) {
-    chartInstance.setOption(getChartOption())
+    const option = getChartOption()
+    const hasData = revenueData.value.length > 0 && revenueData.value.some(d => d.value > 0)
+    chartInstance.setOption(option, hasData ? { replaceMerge: ['graphic'] } : undefined)
   }
 }
 
