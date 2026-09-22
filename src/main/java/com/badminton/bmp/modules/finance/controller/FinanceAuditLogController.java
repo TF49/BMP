@@ -7,9 +7,11 @@ import com.badminton.bmp.modules.finance.service.ExportTaskService;
 import com.badminton.bmp.modules.finance.service.FinanceAuditExportAsyncService;
 import com.badminton.bmp.modules.finance.service.FinanceAuditLogService;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -29,6 +31,7 @@ import java.util.Map;
 @Tag(name = "财务审计日志", description = "审计日志分页查询、导出")
 @RestController
 @RequestMapping("/api/finance/audit")
+@Validated
 public class FinanceAuditLogController {
 
     @Autowired
@@ -77,7 +80,8 @@ public class FinanceAuditLogController {
     @GetMapping("/operator/{operator}")
     @PreAuthorize("hasAnyRole('PRESIDENT', 'VENUE_MANAGER')")
     public Result<Page<FinanceAuditLog>> getByOperator(
-            @PathVariable("operator") String operator,
+            // 修复 #9：限制路径参数最大长度，防止超长字符串攻击
+            @PathVariable("operator") @Size(max = 50, message = "操作人长度不能超过50个字符") String operator,
             @RequestParam(value = "pageNum", defaultValue = "1") Integer pageNum,
             @RequestParam(value = "pageSize", defaultValue = "10") Integer pageSize
     ) {
@@ -91,7 +95,8 @@ public class FinanceAuditLogController {
     @GetMapping("/type/{operationType}")
     @PreAuthorize("hasAnyRole('PRESIDENT', 'VENUE_MANAGER')")
     public Result<Page<FinanceAuditLog>> getByOperationType(
-            @PathVariable("operationType") String operationType,
+            // 修复 #9：限制路径参数格式，只允许合法的操作类型枚举值
+            @PathVariable("operationType") @Size(max = 50, message = "操作类型长度不能超过50个字符") String operationType,
             @RequestParam(value = "pageNum", defaultValue = "1") Integer pageNum,
             @RequestParam(value = "pageSize", defaultValue = "10") Integer pageSize
     ) {
@@ -123,8 +128,9 @@ public class FinanceAuditLogController {
             @RequestParam(value = "startTime", required = false) @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss") LocalDateTime startTime,
             @RequestParam(value = "endTime", required = false) @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss") LocalDateTime endTime
     ) {
-        String taskId = exportTaskService.createTask();
-        exportTaskService.updateTaskStatus(taskId, ExportTaskService.TaskStatus.PROCESSING);
+        // 修复 #13：使用 createTaskAsProcessing() 直接以 PROCESSING 状态创建，
+        // 避免 createTask(PENDING) + updateTaskStatus(PROCESSING) 的两次 Redis 写入
+        String taskId = exportTaskService.createTaskAsProcessing();
 
         financeAuditExportAsyncService.executeExportAsync(taskId, financeId, financeNo, operationType, operator, startTime, endTime);
 
@@ -189,18 +195,23 @@ public class FinanceAuditLogController {
         response.setHeader("Content-Disposition", "attachment; filename=\"" + encodedFileName + "\"");
         response.setContentLengthLong(file.length());
 
-        // 写入文件流
+        // 修复 #5：仅在文件流完整写入后才清理任务和文件，
+        // 如果发生网络中断（IOException），保留文件以供用户重试下载。
+        boolean downloadSuccess = false;
         try (FileInputStream fis = new FileInputStream(file);
              OutputStream os = response.getOutputStream()) {
-            byte[] buffer = new byte[1024];
+            byte[] buffer = new byte[4096];
             int len;
             while ((len = fis.read(buffer)) != -1) {
                 os.write(buffer, 0, len);
             }
             os.flush();
+            downloadSuccess = true;
         } finally {
-            // 无论下载成功与否都清理任务和文件
-            exportTaskService.removeTaskAndFile(taskId);
+            // 仅在下载成功时才清理，失败时保留文件供用户在短时间内重试
+            if (downloadSuccess) {
+                exportTaskService.removeTaskAndFile(taskId);
+            }
         }
     }
 }

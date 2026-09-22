@@ -95,6 +95,8 @@ public class FinanceAuditLogServiceImpl implements FinanceAuditLogService {
         }
 
         queryWrapper.orderByDesc(FinanceAuditLog::getOperationTime);
+        // 修复 #4：数据库层面添加限制，避免全量加载到内存引发 OOM
+        queryWrapper.last("LIMIT " + (EXPORT_MAX_ROWS + 1));
 
         List<FinanceAuditLog> logs = financeAuditLogMapper.selectList(queryWrapper);
 
@@ -142,7 +144,8 @@ public class FinanceAuditLogServiceImpl implements FinanceAuditLogService {
         FinanceAuditLogExportDTO dto = new FinanceAuditLogExportDTO();
         dto.setId(log.getId());
         dto.setFinanceNo(log.getFinanceNo());
-        dto.setOperationType(log.getOperationType()); // 会在getter中转换为中文
+        // 修复 #10：修正注释，转换逻辑位于 FinanceAuditLogExportDTO 的 setOperationType 中
+        dto.setOperationType(log.getOperationType());
         dto.setOperator(log.getOperator());
         dto.setOperationTime(log.getOperationTime() != null 
                 ? log.getOperationTime().format(DATE_TIME_FORMATTER) 

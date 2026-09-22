@@ -19,7 +19,7 @@ public class FinanceAuditLog {
     private String financeNo;
 
     @NotBlank
-    @Pattern(regexp = "CREATE|UPDATE|DELETE|RECONCILE|REFUND")
+    @Pattern(regexp = "CREATE|UPDATE|DELETE|RECONCILE|REFUND|SYSTEM_CANCEL")
     private String operationType;
 
     @NotBlank
@@ -31,7 +31,6 @@ public class FinanceAuditLog {
     private Long operatorId;
 
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
-    @TableField(fill = FieldFill.INSERT)
     private LocalDateTime operationTime;
 
     private String beforeData;

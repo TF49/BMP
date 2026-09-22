@@ -2,7 +2,9 @@ package com.badminton.bmp.common.util;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,6 +45,10 @@ public class SensitiveDataMasker {
                 ObjectNode objectNode = (ObjectNode) rootNode;
                 maskObjectNode(objectNode);
                 return objectMapper.writeValueAsString(objectNode);
+            } else if (rootNode.isArray()) {
+                ArrayNode arrayNode = (ArrayNode) rootNode;
+                maskArrayNode(arrayNode, "");
+                return objectMapper.writeValueAsString(arrayNode);
             }
             return jsonData;
         } catch (Exception e) {
@@ -71,10 +77,33 @@ public class SensitiveDataMasker {
                 // 递归处理嵌套对象
                 maskObjectNode((ObjectNode) fieldValue);
             } else if (fieldValue.isArray()) {
-                // 处理数组（暂不支持，可根据需要扩展）
-                // 数组中的对象也需要脱敏
+                // 修复 #11：支持数组类型节点脱敏（数组中的对象及敏感字段）
+                maskArrayNode((ArrayNode) fieldValue, lowerFieldName);
             }
         });
+    }
+
+    /**
+     * 递归处理JSON数组节点
+     */
+    private static void maskArrayNode(ArrayNode arrayNode, String parentFieldName) {
+        for (int i = 0; i < arrayNode.size(); i++) {
+            JsonNode element = arrayNode.get(i);
+            if (element.isObject()) {
+                maskObjectNode((ObjectNode) element);
+            } else if (element.isArray()) {
+                maskArrayNode((ArrayNode) element, parentFieldName);
+            } else if (element.isTextual()) {
+                String originalValue = element.asText();
+                String maskedValue = maskFieldByName(parentFieldName, originalValue);
+                if (originalValue.equals(maskedValue)) {
+                    maskedValue = maskAuto(originalValue);
+                }
+                if (!originalValue.equals(maskedValue)) {
+                    arrayNode.set(i, new TextNode(maskedValue));
+                }
+            }
+        }
     }
 
     /**

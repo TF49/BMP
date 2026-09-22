@@ -97,8 +97,7 @@ public class ScheduleConfig {
     @Scheduled(cron = "0 0 2 * * ?")
     public void cleanupOldAuditLogs() {
         try {
-            String beforeDate = LocalDateTime.now().minusDays(180)
-                    .toLocalDate().toString();
+            LocalDateTime beforeDate = LocalDateTime.now().minusDays(180);
             int deleted = financeAuditLogMapper.deleteBeforeDate(beforeDate);
             if (deleted > 0) {
                 log.info("清理180天前审计日志 {} 条", deleted);

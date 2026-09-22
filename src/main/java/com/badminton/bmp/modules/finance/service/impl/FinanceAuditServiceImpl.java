@@ -8,16 +8,17 @@ import com.badminton.bmp.modules.finance.mapper.FinanceAuditLogMapper;
 import com.badminton.bmp.modules.finance.service.FinanceAuditService;
 import com.badminton.bmp.modules.system.entity.User;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
-import java.time.LocalDateTime;
 import java.util.Map;
 
 /**
@@ -31,12 +32,13 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
     @Autowired
     private FinanceAuditLogMapper auditLogMapper;
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    // 修复 #7：注册 JavaTimeModule，支持 LocalDateTime 等 Java 8 时间类型的序列化
+    private final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
     // 审计日志失败计数器（用于监控）
-    private static final java.util.concurrent.atomic.AtomicInteger auditLogFailureCount = 
-        new java.util.concurrent.atomic.AtomicInteger(0);
-    
+    private static final java.util.concurrent.atomic.AtomicInteger auditLogFailureCount = new java.util.concurrent.atomic.AtomicInteger(
+            0);
+
     // 失败告警阈值
     private static final int FAILURE_ALERT_THRESHOLD = 10;
 
@@ -45,7 +47,8 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      * 使用默认传播级别，确保SecurityContext可用
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    // 修复 #1：使用 REQUIRES_NEW 开启独立事务，确保审计日志失败不影响主业务事务
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public void logCreate(Finance finance) {
         try {
             FinanceAuditLog auditLog = new FinanceAuditLog();
@@ -53,18 +56,17 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
             auditLog.setFinanceNo(finance.getFinanceNo());
             auditLog.setOperationType("CREATE");
             auditLog.setBeforeData(null);
-            
+
             // 对敏感数据进行脱敏处理
             String afterData = objectMapper.writeValueAsString(finance);
             auditLog.setAfterData(com.badminton.bmp.common.util.SensitiveDataMasker.maskSensitiveFields(afterData));
-            
+
             auditLog.setChangeSummary("创建财务记录：" + finance.getFinanceNo());
 
             setOperatorInfo(auditLog);
-            auditLog.setOperationTime(LocalDateTime.now());
 
             auditLogMapper.insert(auditLog);
-            
+
             // 插入成功，重置失败计数器
             auditLogFailureCount.set(0);
         } catch (Exception e) {
@@ -77,27 +79,26 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      * 记录财务更新操作
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public void logUpdate(Finance oldFinance, Finance newFinance) {
         try {
             FinanceAuditLog auditLog = new FinanceAuditLog();
             auditLog.setFinanceId(newFinance.getId());
             auditLog.setFinanceNo(newFinance.getFinanceNo());
             auditLog.setOperationType("UPDATE");
-            
+
             // 对敏感数据进行脱敏处理
             String beforeData = objectMapper.writeValueAsString(oldFinance);
             String afterData = objectMapper.writeValueAsString(newFinance);
             auditLog.setBeforeData(com.badminton.bmp.common.util.SensitiveDataMasker.maskSensitiveFields(beforeData));
             auditLog.setAfterData(com.badminton.bmp.common.util.SensitiveDataMasker.maskSensitiveFields(afterData));
-            
+
             auditLog.setChangeSummary(buildChangeDescription(oldFinance, newFinance));
 
             setOperatorInfo(auditLog);
-            auditLog.setOperationTime(LocalDateTime.now());
 
             auditLogMapper.insert(auditLog);
-            
+
             // 插入成功，重置失败计数器
             auditLogFailureCount.set(0);
         } catch (Exception e) {
@@ -109,26 +110,25 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      * 记录财务删除操作
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public void logDelete(Finance finance) {
         try {
             FinanceAuditLog auditLog = new FinanceAuditLog();
             auditLog.setFinanceId(finance.getId());
             auditLog.setFinanceNo(finance.getFinanceNo());
             auditLog.setOperationType("DELETE");
-            
+
             // 对敏感数据进行脱敏处理
             String beforeData = objectMapper.writeValueAsString(finance);
             auditLog.setBeforeData(com.badminton.bmp.common.util.SensitiveDataMasker.maskSensitiveFields(beforeData));
-            
+
             auditLog.setAfterData(null);
             auditLog.setChangeSummary("删除财务记录：" + finance.getFinanceNo());
 
             setOperatorInfo(auditLog);
-            auditLog.setOperationTime(LocalDateTime.now());
 
             auditLogMapper.insert(auditLog);
-            
+
             // 插入成功，重置失败计数器
             auditLogFailureCount.set(0);
         } catch (Exception e) {
@@ -141,30 +141,23 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      */
     private void handleAuditLogFailure(String operationType, Long financeId, String financeNo, Exception e) {
         int count = auditLogFailureCount.incrementAndGet();
-        
-        // 记录详细错误日志
-        log.error("记录财务审计日志失败[第{}次]: operationType={}, financeId={}, financeNo={}", 
+
+        // 每次失败都记录详细错误日志
+        log.error("记录财务审计日志失败[第{}次]: operationType={}, financeId={}, financeNo={}",
                 count, operationType, financeId, financeNo, e);
-        
-        // 达到阈值时发出告警
-        if (count >= FAILURE_ALERT_THRESHOLD) {
+
+        // 修复 #12：精准告警逻辑 —— 仅在首次达到阈值时发出严重告警，
+        // 后续每隔 10 次补充告警，避免告警风暴（不再每次都重复打印 alertMessage）
+        if (count == FAILURE_ALERT_THRESHOLD || (count > FAILURE_ALERT_THRESHOLD && count % 10 == 0)) {
             String alertMessage = String.format(
-                "🔴 严重告警：财务审计日志已连续失败%d次！" +
-                "最新失败: operationType=%s, financeId=%s, financeNo=%s, " +
-                "错误: %s。请立即检查数据库连接和审计日志表状态！",
-                count, operationType, financeId, financeNo, e.getMessage()
-            );
-            
-            // 记录严重级别日志
+                    "🔴 严重告警：财务审计日志已连续失败%d次！" +
+                            "最新失败: operationType=%s, financeId=%s, financeNo=%s, " +
+                            "错误: %s。请立即检查数据库连接和审计日志表状态！",
+                    count, operationType, financeId, financeNo, e.getMessage());
             log.error(alertMessage);
-            
+
             // TODO: 这里可以集成告警系统（如钉钉、邮件、短信等）
             // alertService.sendCriticalAlert("财务审计日志失败", alertMessage);
-            
-            // 超过阈值后每10次失败再次告警（避免告警风暴）
-            if (count % 10 == 0) {
-                log.error("⚠️ 财务审计日志持续失败，已累计{}次失败", count);
-            }
         }
     }
 
@@ -173,27 +166,26 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      * 对账是重要的财务审计活动，需要记录执行人、时间和结果
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public void logReconciliation(String reconciliationType, Map<String, Object> reconciliationResult) {
         try {
             FinanceAuditLog auditLog = new FinanceAuditLog();
             auditLog.setFinanceId(null);
             auditLog.setFinanceNo(null);
             auditLog.setOperationType("RECONCILE");
-            
+
             // 将对账结果序列化为JSON
             auditLog.setBeforeData(null);
             auditLog.setAfterData(objectMapper.writeValueAsString(reconciliationResult));
-            
+
             // 构建对账摘要
             String summary = buildReconciliationSummary(reconciliationType, reconciliationResult);
             auditLog.setChangeSummary(summary);
-            
+
             // 在备注中记录对账类型
             auditLog.setRemark("[RECONCILIATION] 类型:" + reconciliationType);
 
             setOperatorInfo(auditLog);
-            auditLog.setOperationTime(LocalDateTime.now());
 
             auditLogMapper.insert(auditLog);
         } catch (Exception e) {
@@ -206,7 +198,7 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      */
     private String buildReconciliationSummary(String reconciliationType, Map<String, Object> result) {
         StringBuilder summary = new StringBuilder();
-        
+
         // 对账类型
         switch (reconciliationType) {
             case "FULL":
@@ -233,13 +225,13 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
             default:
                 summary.append("对账操作：").append(reconciliationType);
         }
-        
+
         // 对账结果
         Boolean passed = (Boolean) result.get("passed");
         if (passed != null) {
             summary.append(" - ");
             summary.append(passed ? "通过" : "不通过");
-            
+
             // 如果不通过，添加差异信息
             if (!passed) {
                 Object message = result.get("message");
@@ -248,7 +240,7 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
                 }
             }
         }
-        
+
         return summary.toString();
     }
 
@@ -257,35 +249,34 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      * 退款是财务的逆向操作，风险较高，需要单独审计追踪
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public void logRefund(Finance originalFinance, Finance refundFinance, String refundReason) {
         try {
             FinanceAuditLog auditLog = new FinanceAuditLog();
             auditLog.setFinanceId(refundFinance.getId());
             auditLog.setFinanceNo(refundFinance.getFinanceNo());
             auditLog.setOperationType("REFUND");
-            
+
             // 记录原始收入和退款支出的关联信息（脱敏处理）
             String beforeData = originalFinance == null ? null : objectMapper.writeValueAsString(originalFinance);
             String afterData = objectMapper.writeValueAsString(refundFinance);
-            
-            auditLog.setBeforeData(beforeData == null ? null : 
-                com.badminton.bmp.common.util.SensitiveDataMasker.maskSensitiveFields(beforeData));
+
+            auditLog.setBeforeData(beforeData == null ? null
+                    : com.badminton.bmp.common.util.SensitiveDataMasker.maskSensitiveFields(beforeData));
             auditLog.setAfterData(com.badminton.bmp.common.util.SensitiveDataMasker.maskSensitiveFields(afterData));
-            
+
             // 构建详细的退款摘要
             String summary = buildRefundSummary(originalFinance, refundFinance, refundReason);
             auditLog.setChangeSummary(summary);
-            
+
             // 在备注中记录退款关键信息
             auditLog.setRemark(buildRefundRemark(originalFinance, refundFinance, refundReason));
 
             setOperatorInfo(auditLog);
-            auditLog.setOperationTime(LocalDateTime.now());
 
             auditLogMapper.insert(auditLog);
         } catch (Exception e) {
-            log.error("记录退款审计日志失败: refundFinanceId={}, refundFinanceNo={}", 
+            log.error("记录退款审计日志失败: refundFinanceId={}, refundFinanceNo={}",
                     refundFinance.getId(), refundFinance.getFinanceNo(), e);
         }
     }
@@ -295,18 +286,18 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      */
     private String buildRefundSummary(Finance originalFinance, Finance refundFinance, String refundReason) {
         StringBuilder summary = new StringBuilder("退款操作：");
-        
+
         if (originalFinance != null) {
             summary.append("原单号 ").append(originalFinance.getFinanceNo())
-                   .append("，原金额 ").append(originalFinance.getAmount()).append(" 元");
+                    .append("，原金额 ").append(originalFinance.getAmount()).append(" 元");
         }
-        
+
         summary.append(" → 退款金额 ").append(refundFinance.getAmount()).append(" 元");
-        
+
         if (refundReason != null && !refundReason.isEmpty()) {
             summary.append("，原因：").append(refundReason);
         }
-        
+
         return summary.toString();
     }
 
@@ -315,32 +306,33 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      */
     private String buildRefundRemark(Finance originalFinance, Finance refundFinance, String refundReason) {
         StringBuilder remark = new StringBuilder("[REFUND]");
-        
+
         if (originalFinance != null) {
             remark.append(" 原单号:").append(originalFinance.getFinanceNo());
             if (originalFinance.getBusinessId() != null) {
                 remark.append(";原业务ID:").append(originalFinance.getBusinessId());
             }
         }
-        
+
         remark.append(";退款单号:").append(refundFinance.getFinanceNo());
         remark.append(";退款金额:").append(refundFinance.getAmount());
         remark.append(";业务类型:").append(refundFinance.getBusinessType());
-        
+
         if (refundFinance.getBusinessId() != null) {
             remark.append(";业务ID:").append(refundFinance.getBusinessId());
         }
-        
+
         if (refundReason != null && !refundReason.isEmpty()) {
             remark.append(";退款原因:").append(refundReason);
         }
-        
+
         return remark.toString();
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
-    public void logSystemAutoCancel(String businessType, Long businessId, String businessNo, Object beforeData, String summary) {
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
+    public void logSystemAutoCancel(String businessType, Long businessId, String businessNo, Object beforeData,
+            String summary) {
         try {
             FinanceAuditLog auditLog = new FinanceAuditLog();
             auditLog.setFinanceId(null);
@@ -351,10 +343,10 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
             auditLog.setChangeSummary(summary);
             auditLog.setRemark(buildSystemAutoCancelRemark(businessType, businessId, businessNo));
             setSystemOperatorInfo(auditLog);
-            auditLog.setOperationTime(LocalDateTime.now());
             auditLogMapper.insert(auditLog);
         } catch (Exception e) {
-            log.error("记录系统自动取消审计日志失败: businessType={}, businessId={}, businessNo={}", businessType, businessId, businessNo, e);
+            log.error("记录系统自动取消审计日志失败: businessType={}, businessId={}, businessNo={}", businessType, businessId,
+                    businessNo, e);
         }
     }
 
@@ -390,6 +382,11 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
             auditLog.setUserAgent("ERROR");
             log.warn("捕获IP地址或User-Agent失败", e);
         }
+
+        // 修复 #8：统一在公共方法中设置 operationTime，确保不依赖未配置的 MetaObjectHandler
+        if (auditLog.getOperationTime() == null) {
+            auditLog.setOperationTime(java.time.LocalDateTime.now());
+        }
     }
 
     /**
@@ -420,6 +417,11 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
             auditLog.setIpAddress("SYSTEM_TASK");
             auditLog.setUserAgent("SYSTEM_TASK");
         }
+
+        // 修复 #8：统一在公共方法中设置 operationTime
+        if (auditLog.getOperationTime() == null) {
+            auditLog.setOperationTime(java.time.LocalDateTime.now());
+        }
     }
 
     /**
@@ -428,8 +430,8 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      */
     private HttpServletRequest getCurrentRequest() {
         try {
-            ServletRequestAttributes attributes = 
-                (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
+            ServletRequestAttributes attributes = (ServletRequestAttributes) RequestContextHolder
+                    .getRequestAttributes();
             return attributes != null ? attributes.getRequest() : null;
         } catch (Exception e) {
             return null;
@@ -460,7 +462,8 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
             desc.append("金额从").append(oldFinance.getAmount()).append("改为").append(newFinance.getAmount()).append("; ");
         }
         if (!equals(oldFinance.getBusinessType(), newFinance.getBusinessType())) {
-            desc.append("业务类型从").append(oldFinance.getBusinessType()).append("改为").append(newFinance.getBusinessType()).append("; ");
+            desc.append("业务类型从").append(oldFinance.getBusinessType()).append("改为").append(newFinance.getBusinessType())
+                    .append("; ");
         }
         if (!equals(oldFinance.getIncomeExpenseType(), newFinance.getIncomeExpenseType())) {
             String oldType = oldFinance.getIncomeExpenseType() == 1 ? "收入" : "支出";
@@ -478,8 +481,10 @@ public class FinanceAuditServiceImpl implements FinanceAuditService {
      * 安全的对象比较
      */
     private boolean equals(Object obj1, Object obj2) {
-        if (obj1 == null && obj2 == null) return true;
-        if (obj1 == null || obj2 == null) return false;
+        if (obj1 == null && obj2 == null)
+            return true;
+        if (obj1 == null || obj2 == null)
+            return false;
         return obj1.equals(obj2);
     }
 }

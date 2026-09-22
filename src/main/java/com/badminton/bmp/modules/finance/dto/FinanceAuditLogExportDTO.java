@@ -73,6 +73,9 @@ public class FinanceAuditLogExportDTO {
             case "REFUND":
                 this.operationTypeDisplay = "退款";
                 break;
+            case "SYSTEM_CANCEL":
+                this.operationTypeDisplay = "系统取消";
+                break;
             default:
                 this.operationTypeDisplay = operationType;
         }
