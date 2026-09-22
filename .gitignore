@@ -70,3 +70,37 @@ dist/
 
 # Generated project inventories
 bmp-agent/project_structure.txt
+
+# Python 虚拟环境（根目录 & bmp-agent）
+.venv/
+bmp-agent/venv/
+bmp-agent/.venv/
+
+# Python 编译缓存
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+
+# Python 工具缓存
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# 测试覆盖率
+.coverage
+htmlcov/
+
+# Python 数据库文件
+*.db
+*.sqlite
+
+# UniApp 编译输出
+BMP-uniapp/unpackage/
+BMP-uniapp/dist/
+
+# Windows 系统文件
+desktop.ini
+ehthumbs.db
