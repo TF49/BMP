@@ -1,7 +1,7 @@
 # 羽擎（Badminton Management Platform，BMP）
 
-> 面向羽毛球场馆经营场景的单仓多端管理系统：**Spring Boot 后端** + **Vue 3 Web** + **UniApp 微信小程序**。  
-> 项目功能开发已完成（v1.0.0），适合作为毕业设计、课程设计或开源展示仓库发布到 GitHub。
+> 面向羽毛球场馆经营场景的单仓多端管理系统：**Spring Boot 后端** + **FastAPI / LangGraph 三智能体服务** + **Vue 3 Web** + **UniApp 微信小程序**。  
+> 核心业务平台（v1.0.0）与智能体服务底座（预订 / 经营分析 / 场馆客服）均已落地，适合作为全栈工程展示或继续演进的仓库。
 
 ## 功能概览
 
@@ -13,12 +13,14 @@
 | 人员与权限 | 五角色 RBAC、JWT 双 Token、教练学员视图、课程考勤状态机 |
 | 运营辅助 | Dashboard / 官网公开概览、综合搜索、通知、天气、地图、WebSocket / STOMP 推送 |
 | 支付治理 | 待支付订单超时自动取消（可配置秒级超时，前后端倒计时一致） |
+| 智能体服务 | 智能预订（报价确认 + 幂等建单）、经营分析（只读聚合 + 受控 ECharts）、场馆客服（知识库引用 + 实时回源 + 转人工） |
 
 ## 技术栈
 
 | 端 | 技术 |
 |----|------|
 | 后端 | Java 17、Spring Boot 3.2、Spring Security、MyBatis-Plus、MySQL 8、Redis（可选）、WebSocket |
+| 智能体服务 | Python 3.12.13、FastAPI、LangGraph、OpenAI 兼容接口、PostgreSQL（可选）、Redis（可选） |
 | Web | Vue 3.5、Vue Router 4、Element Plus、ECharts、Axios、Vue CLI 5 |
 | 移动端 | UniApp 3、Vue 3、TypeScript、Pinia、Vite、uview-plus |
 
@@ -134,6 +136,23 @@ npm run dev:mp-weixin
 
 使用微信开发者工具打开 `BMP-uniapp/dist/dev/mp-weixin` 目录预览。
 
+### 5. 启动智能体服务（可选，`bmp-agent/`）
+
+```powershell
+cd bmp-agent
+Copy-Item .env.example .env   # 填入 OPENAI_API_KEY 及与 Java 一致的签名/服务密钥
+.\venv\Scripts\uvicorn app.main:app --reload --port 8000
+```
+
+或使用根目录容器编排一键拉起 PostgreSQL + Redis + `bmp-agent`：
+
+```powershell
+docker compose -f docker-compose.agent.yml up -d
+```
+
+- FastAPI 文档：<http://localhost:8000/docs>
+- 健康检查：<http://localhost:8000/health>
+
 ## 支付超时自动取消
 
 业务订单支持「待支付超时自动取消」，配置以秒为主：
@@ -161,22 +180,22 @@ BMP_PAYMENT_AUTO_CANCEL_SCAN_INTERVAL_MS=60000
 - STOMP `CONNECT` 通过 `token` 或 `Authorization: Bearer ...` 鉴权，客户端订阅 `/user/queue/notifications`
 - 学员风险阈值由 `coach.risk-threshold.attendance-rate`（默认 70）和 `coach.risk-threshold.inactive-days`（默认 14）控制
 
-> 当前 `SecurityConfig` 的匿名握手白名单只显式覆盖 `/ws` 与 `/ws/**`，尚未覆盖 `/ws-native`。部署小程序实时推送前，应补齐 `/ws-native` 握手放行规则并做真机联调；REST 查询与考勤接口不受此项影响。
+> `SecurityConfig` 已放行 `/ws`、`/ws/**` 与 `/ws-native`、`/ws-native/**` 的匿名握手，鉴权统一在 STOMP `CONNECT` 阶段由 `WebSocketAuthInterceptor` 完成；生产部署前请配置 `WS_ALLOWED_ORIGINS` 为正式域名。
 
 ## 仓库结构
 
 ```text
 BMP/
 ├── pom.xml                          # Maven 后端
-├── src/main/java/                   # Spring Boot 源码
+├── src/main/java/                   # Spring Boot 源码（含 modules/agent 网关与 Tool 层）
 ├── src/main/resources/sql/          # 数据库全量脚本 badminton.sql
-├── vue/                             # Vue 3 Web（官网 + 管理 + 用户 + 教练）
+├── bmp-agent/                       # FastAPI + LangGraph 三智能体独立服务
+├── vue/                             # Vue 3 Web（官网 + 管理 + 用户 + 教练 + Agent 工作台）
 ├── BMP-uniapp/                      # UniApp 小程序
-├── README.md                        # 本文件
-├── 项目开发文档.md
-├── 项目分析总结.md
-├── API文档.md
-└── 数据库设计文档.md
+├── docker-compose.agent.yml         # Agent 服务与 PG/Redis 容器编排
+├── docs/01-技术与安全架构设计.md     # 智能体架构与安全防线
+├── AGENTS.md                        # 协作红线与常用验证命令
+└── README.md                        # 本文件
 ```
 
 ## 可选环境变量（生产）
@@ -196,19 +215,17 @@ BMP/
 
 | 文档 | 说明 |
 |------|------|
-| [项目开发文档.md](./项目开发文档.md) | 系统架构、能力地图、权限、目录约定 |
-| [项目分析总结.md](./项目分析总结.md) | 项目阶段、交付说明、后续可选优化 |
-| [API文档.md](./API文档.md) | 接口索引与联调速查 |
-| [数据库设计文档.md](./数据库设计文档.md) | 27 张表、关系与初始化 |
+| [AGENTS.md](./AGENTS.md) | 仓库结构、核心安全红线与全栈验证命令 |
+| [docs/01-技术与安全架构设计.md](./docs/01-技术与安全架构设计.md) | 三智能体混合架构、存储分层与六道安全防线 |
+| [bmp-agent/README.md](./bmp-agent/README.md) | Python 智能体服务启动、测试与评测说明 |
 | [BMP-uniapp/README.md](./BMP-uniapp/README.md) | 移动端专项说明 |
 
 ## 提交到 GitHub 前检查
 
-- [x] 确认 `.gitignore` 已排除 `node_modules/`、`target/`、`uploads/`、`logs/`、`.env*`、`.parcel-cache/`、`.codex/`
-- [ ] 勿提交真实数据库密码、JWT 密钥、第三方 API Key（生产务必用环境变量覆盖 `JWT_SECRET`）
+- [x] 确认 `.gitignore` 已排除 `node_modules/`、`target/`、`uploads/`、`logs/`、`.env*`、`.venv/`、`venv/`
+- [ ] 勿提交真实数据库密码、JWT 密钥、大模型与第三方 API Key（生产务必用环境变量注入）
 - [x] SQL 与 `vue/src/config/contact.ts` 已使用演示占位数据（手机号/身份证/联系方式为虚构值）
-- [ ] 答辩稿 `docs/presentation/` 中的组员姓名若需匿名，请自行调整蓝图 JSON/HTML
-- [ ] 在仓库 Description 中注明：Java 17 + Vue 3 + UniApp 羽毛球场馆管理系统
+- [ ] 在仓库 Description 中注明：Java 17 + FastAPI/LangGraph + Vue 3 + UniApp 羽毛球场馆智能管理系统
 
 ## 许可证
 

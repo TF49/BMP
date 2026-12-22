@@ -169,9 +169,20 @@ uv run pytest
 
 ### 接口边界
 
-- Java 面向前端：`/api/agent/**`
-- FastAPI 内部处理：`POST /api/v1/agent/process`
+- Java 面向前端：`/api/agent/**`（会话管理、消息、结构化 `confirm`/`reject` 动作确认）
+- Java 内部受限工具：`/api/agent-tools/**`
+- FastAPI 内部处理：`POST /api/v1/agent/process`、`POST /api/v1/agent/stream`（SSE）
+- FastAPI 会话清理：`DELETE /api/v1/agent/conversations/{conversation_id}`
 - FastAPI 健康检查：`GET /health`
+
+### 容器化运行
+
+根目录提供了 `docker-compose.agent.yml` 与 `bmp-agent/Dockerfile`，可一键拉起 PostgreSQL (pgvector)、Redis 与 `bmp-agent`：
+
+```powershell
+# 在仓库根目录执行
+docker compose -f docker-compose.agent.yml up -d --build
+```
 
 ## 🔐 安全配置
 
@@ -181,9 +192,9 @@ uv run pytest
 
 ## 📖 开发指南
 
-详细的开发指南请参考：
-- [技术架构文档](../docs/技术架构文档.md)
-- [优先级实施计划](../docs/BMP三智能体优先级实施计划.md)
+详细的架构与协作约束请参考：
+- [技术与安全架构设计](../docs/01-技术与安全架构设计.md)
+- [仓库开发与安全红线](../AGENTS.md)
 
 ## 🤝 贡献
 
