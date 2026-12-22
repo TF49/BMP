@@ -28,7 +28,11 @@ export interface AgentQuote {
 /** 待执行 / 已执行动作。字段随 type 变化，保留原始结构供组件按需消费。 */
 export interface AgentAction {
   // 预订确认：type = 'confirm_booking'
+  action_id?: string
+  actionId?: string
   type?: string
+  title?: string
+  description?: string
   prompt?: string
   quote?: AgentQuote
   idempotency_key?: string
@@ -102,14 +106,36 @@ export function createAgentConversation(agentType: AgentType) {
  * 发送一条用户消息。
  *
  * 关闭全局错误 Toast，由页面内联展示错误与降级提示，避免与气泡重复弹出。
- * 预订 Agent 的「确认 / 取消」同样通过本接口再发一条「确认」「取消」消息触发
- * （后端以 LangGraph interrupt/resume 恢复），不要调用 /actions 端点。
  */
 export function sendAgentMessage(conversationId: string, payload: AgentMessagePayload) {
   return request<AgentResponse>({
     url: `/agent/conversations/${conversationId}/messages`,
     method: 'POST',
     data: payload,
+    suppressErrorToast: true
+  })
+}
+
+/**
+ * 确认一次待执行动作（携带 actionId 走网关幂等校验）。
+ */
+export function confirmAgentAction(conversationId: string, actionId: string, remark?: string) {
+  return request<AgentResponse>({
+    url: `/agent/conversations/${conversationId}/actions/${actionId}/confirm`,
+    method: 'POST',
+    data: remark ? { remark } : {},
+    suppressErrorToast: true
+  })
+}
+
+/**
+ * 拒绝/取消一次待执行动作（携带 actionId 走网关幂等校验）。
+ */
+export function rejectAgentAction(conversationId: string, actionId: string, remark?: string) {
+  return request<AgentResponse>({
+    url: `/agent/conversations/${conversationId}/actions/${actionId}/reject`,
+    method: 'POST',
+    data: remark ? { remark } : {},
     suppressErrorToast: true
   })
 }

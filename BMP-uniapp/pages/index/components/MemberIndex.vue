@@ -2,11 +2,11 @@
   <view class="home-page bg-surface text-on-surface min-h-screen pb-24">
     <scroll-view scroll-y class="main-content">
       <view class="w-full bg-[#f3f3f3] flex justify-between items-center px-6 py-4 pb-6" :style="{ paddingTop: (statusBarHeight || 44) + 'px' }">
-        <view class="flex items-center gap-3">
+        <view class="flex items-center gap-3" @tap="handleUserClick">
           <view class="w-10 h-10 rounded-full overflow-hidden">
             <image class="w-full h-full object-cover" mode="aspectFill" :src="avatarUrl" />
           </view>
-          <text class="font-lexend text-xl font-bold tracking-tight text-[#1a1a1a]">Kinetic Logic</text>
+          <text class="font-lexend text-xl font-bold tracking-tight text-[#1a1a1a]">{{ topBarTitle }}</text>
         </view>
         <view class="text-[#5f5e5e]" :style="{ marginRight: navBarMarginRight + 'px' }" @tap="navigateTo('/pages/notice/index')">
           <uni-icons type="chatbubble" size="20" color="#5f5e5e"></uni-icons>
@@ -203,6 +203,10 @@ const nextBooking = ref<BookingItem | null>(null)
 const pendingPayItems = ref<MemberPendingPayItem[]>([])
 
 async function loadPendingPaySummary() {
+  if (!userStore.isLoggedIn) {
+    pendingPayItems.value = []
+    return
+  }
   try {
     const member = await fetchCurrentMember(true)
     pendingPayItems.value = await fetchMemberPendingPayItems(member.id)
@@ -213,6 +217,11 @@ async function loadPendingPaySummary() {
 }
 
 async function loadDashboardData() {
+  if (!userStore.isLoggedIn) {
+    nextBooking.value = null
+    pendingPayItems.value = []
+    return
+  }
   try {
     const member = await fetchCurrentMember(true)
     const [result] = await Promise.all([
@@ -241,6 +250,7 @@ const {
 const avatarUrl = computed(() => getAvatarImage(userStore.userInfo?.avatar))
 const balanceText = computed(() => Number(currentMember.value?.balance || 0).toFixed(2))
 const memberTypeText = computed(() => {
+  if (!userStore.isLoggedIn) return '未登录'
   const typeMap: Record<string, string> = {
     NORMAL: '普通会员',
     MEMBER: '正式会员',
@@ -252,8 +262,12 @@ const memberTypeText = computed(() => {
   return typeMap[currentMember.value?.memberType || 'NORMAL'] || '普通会员'
 })
 
-const nextBookingTitle = computed(() => nextBooking.value?.courtName || '暂无待进行预约')
+const nextBookingTitle = computed(() => {
+  if (!userStore.isLoggedIn) return '登录体验完整服务'
+  return nextBooking.value?.courtName || '暂无待进行预约'
+})
 const nextBookingTime = computed(() => {
+  if (!userStore.isLoggedIn) return '去登录'
   if (!nextBooking.value?.startTime || !nextBooking.value?.endTime) {
     return '去预约一片场地'
   }
@@ -302,7 +316,24 @@ onShow(() => {
   void loadDashboardData()
 })
 
+const topBarTitle = computed(() => {
+  if (!userStore.isLoggedIn) return '点击登录'
+  return userStore.userInfo?.nickname || userStore.userInfo?.username || 'Kinetic Logic'
+})
+
+function handleUserClick() {
+  if (!userStore.isLoggedIn) {
+    uni.navigateTo({ url: '/pages/login/login' })
+  } else {
+    uni.navigateTo({ url: '/pages/profile/index' })
+  }
+}
+
 const navigateTo = (url: string) => {
+  if (!userStore.isLoggedIn) {
+    uni.navigateTo({ url: '/pages/login/login' })
+    return
+  }
   uni.navigateTo({ url })
 }
 </script>

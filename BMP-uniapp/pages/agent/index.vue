@@ -98,8 +98,10 @@ import { onLoad } from '@dcloudio/uni-app'
 import MobileLayout from '@/components/MobileLayout.vue'
 import AgentMessageList from '@/components/agent/AgentMessageList.vue'
 import {
+  confirmAgentAction,
   createAgentConversation,
   deleteAgentConversation,
+  rejectAgentAction,
   sendAgentMessage,
   type AgentAction,
   type AgentResponse,
@@ -244,11 +246,63 @@ function onSend() {
 }
 
 function onConfirm(payload: { message: ChatMessage; action: AgentAction }) {
+  const actionId = payload.action?.action_id || payload.action?.actionId
+  if (actionId) {
+    void handleActionDecision('confirm', actionId, payload.message.id)
+    return
+  }
   void handleSend('确认', { fromMessageId: payload.message.id })
 }
 
 function onReject(payload: { message: ChatMessage; action: AgentAction }) {
+  const actionId = payload.action?.action_id || payload.action?.actionId
+  if (actionId) {
+    void handleActionDecision('reject', actionId, payload.message.id)
+    return
+  }
   void handleSend('取消', { fromMessageId: payload.message.id })
+}
+
+async function handleActionDecision(
+  decision: 'confirm' | 'reject',
+  actionId: string,
+  fromMessageId: string
+) {
+  if (sending.value) return
+  if (!userStore.isLoggedIn) {
+    uni.redirectTo({ url: '/pages/login/login' })
+    return
+  }
+
+  const bucket = current.value
+  const label = decision === 'confirm' ? '确认预约' : '取消预约'
+  bucket.messages.push({ id: genId(), role: 'user', content: label })
+  saveStorageSession(currentType.value)
+
+  confirmingId.value = fromMessageId
+  sending.value = true
+
+  try {
+    const conversationId = await ensureConversation()
+    const res =
+      decision === 'confirm'
+        ? await confirmAgentAction(conversationId, actionId)
+        : await rejectAgentAction(conversationId, actionId)
+    bucket.messages.push(toAgentMessage(res))
+    markActionDone(bucket.messages, fromMessageId)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err || '')
+    bucket.messages.push({
+      id: genId(),
+      role: 'agent',
+      content: buildDegradeText(message),
+      error: true
+    })
+  } finally {
+    sending.value = false
+    confirmingId.value = ''
+    saveStorageSession(currentType.value)
+  }
 }
 
 function onRetry(message: ChatMessage) {

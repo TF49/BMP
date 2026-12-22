@@ -9,16 +9,6 @@ import { useCurrentMember } from '@/composables/useCurrentMember'
 
 export const useUserStore = defineStore('user', () => {
   const { clearCurrentMember } = useCurrentMember()
-  // 状态
-  const token = ref<string>('')
-  const refreshTokenValue = ref<string>('')
-  const userInfo = ref<UserInfo | null>(null)
-
-  // 计算属性
-  const isLoggedIn = computed(() => !!token.value)
-  const userRole = computed(() => userInfo.value?.role || '')
-  const userId = computed(() => userInfo.value?.id || 0)
-
   const normalizeUserInfo = (user: UserInfo | null) => {
     if (!user) return null
 
@@ -28,6 +18,16 @@ export const useUserStore = defineStore('user', () => {
       avatar: user.avatar ? resolveImageUrl(user.avatar) : ''
     }
   }
+
+  // 状态（同步从本地缓存读取初始状态，防止启动异步检查前的状态抖动）
+  const token = ref<string>(uni.getStorageSync('token') || '')
+  const refreshTokenValue = ref<string>(uni.getStorageSync('refreshToken') || '')
+  const userInfo = ref<UserInfo | null>(normalizeUserInfo(uni.getStorageSync('userInfo') || null))
+
+  // 计算属性
+  const isLoggedIn = computed(() => !!token.value)
+  const userRole = computed(() => userInfo.value?.role || '')
+  const userId = computed(() => userInfo.value?.id || 0)
 
   // 方法
   async function doLogin(params: { username: string; password: string }) {
