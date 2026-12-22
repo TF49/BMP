@@ -4,7 +4,7 @@ from typing import Protocol
 from pydantic import BaseModel
 
 from app.core.exceptions import AgentException
-from app.llm.schemas import ChatMessage, ChatResult
+from app.llm.schemas import ChatMessage, ChatResult, ToolDefinition
 
 
 class ModelConfigurationError(AgentException):
@@ -39,3 +39,17 @@ class ChatModel(Protocol):
     def generate_stream(self, messages: Sequence[ChatMessage]) -> AsyncIterator[str]: ...
 
     async def health_check(self) -> bool: ...
+
+
+class ToolCallingChatModel(ChatModel, Protocol):
+    """支持原生 Function / Tool Calling 的模型协议。"""
+
+    supports_tool_calling: bool
+
+    async def generate_with_tools(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[ToolDefinition],
+        *,
+        tool_choice: str = "auto",
+    ) -> ChatResult: ...

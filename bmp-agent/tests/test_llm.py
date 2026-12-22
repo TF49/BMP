@@ -275,3 +275,79 @@ async def test_chat_client_generate_stream() -> None:
     chunks = [c async for c in model.generate_stream([ChatMessage(role="user", content="hi")])]
     assert chunks == ["hello ", "world"]
 
+
+async def test_chat_client_generate_with_tools() -> None:
+    from app.llm.schemas import ToolCall, ToolDefinition
+
+    fn_call = SimpleNamespace(
+        id="call_abc",
+        function=SimpleNamespace(name="get_overview", arguments='{"venue_id": 1}'),
+    )
+    chat_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[fn_call]))],
+        model="test-chat",
+        usage=SimpleNamespace(prompt_tokens=20, completion_tokens=8),
+    )
+    create_mock = AsyncMock(return_value=chat_resp)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+    model = OpenAICompatibleChatModel(model_settings(), client=client)
+
+    tools = [
+        ToolDefinition(
+            name="get_overview",
+            description="查询经营总览",
+            parameters={"type": "object", "properties": {"venue_id": {"type": "integer"}}},
+        )
+    ]
+    messages = [
+        ChatMessage(role="system", content="sys"),
+        ChatMessage(role="user", content="查1号馆总览"),
+        ChatMessage(
+            role="assistant",
+            content="",
+            tool_calls=[ToolCall(id="call_prev", name="get_overview", arguments={"venue_id": 1})],
+        ),
+        ChatMessage(role="tool", tool_call_id="call_prev", name="get_overview", content='{"ok":true}'),
+    ]
+
+    result = await model.generate_with_tools(messages, tools)
+    assert result.content == ""
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].id == "call_abc"
+    assert result.tool_calls[0].name == "get_overview"
+    assert result.tool_calls[0].arguments == {"venue_id": 1}
+    assert result.input_tokens == 20
+    assert result.output_tokens == 8
+
+    sent_kwargs = create_mock.call_args.kwargs
+    assert sent_kwargs["tools"][0]["function"]["name"] == "get_overview"
+    assert sent_kwargs["messages"][2]["tool_calls"][0]["id"] == "call_prev"
+    assert sent_kwargs["messages"][3]["role"] == "tool"
+
+
+async def test_responses_client_generate_with_tools() -> None:
+    from app.llm.schemas import ToolDefinition
+
+    fn_item = SimpleNamespace(
+        type="function_call",
+        call_id="call_resp_1",
+        name="list_venues",
+        arguments="{}",
+    )
+    resp_obj = SimpleNamespace(
+        output_text="",
+        output=[fn_item],
+        model="test-responses",
+        usage=SimpleNamespace(input_tokens=15, output_tokens=6),
+    )
+    responses = FakeResponses(resp_obj)
+    model = OpenAICompatibleChatModel(model_settings(), client=FakeClient(responses))
+
+    tools = [ToolDefinition(name="list_venues", description="列举场馆", parameters={"type": "object"})]
+    result = await model.generate_with_tools([ChatMessage(role="user", content="有哪些馆")], tools)
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].id == "call_resp_1"
+    assert result.tool_calls[0].name == "list_venues"
+    assert responses.calls[0]["tools"][0]["name"] == "list_venues"
+
+

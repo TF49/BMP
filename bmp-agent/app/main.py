@@ -105,6 +105,7 @@ def _build_agent_runtime(
                 model=chat_model,
                 booking_tool=BookingTool(runtime_tool_client),
                 court_tool=CourtTool(runtime_tool_client),
+                venue_tool=VenueTool(runtime_tool_client),
                 checkpoint_store=checkpoint_store,
             )
             analytics_agent = AnalyticsAgent(

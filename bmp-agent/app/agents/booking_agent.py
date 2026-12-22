@@ -7,6 +7,7 @@
 - 槽位提取以 LLM ``generate_structured`` 为主、确定性正则兜底；缺字段时每次只追问一个。
 """
 
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -23,6 +24,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.base import AgentMetadata, AgentResult
 from app.agents.sse_utils import sse_json
+from app.agents.tool_calling import (
+    RegisteredTool,
+    ToolExecutionOutcome,
+    run_tool_calling_loop,
+    supports_native_tool_calling,
+)
 from app.core.exceptions import AgentException
 from app.llm.base import ChatModel
 from app.llm.schemas import ChatMessage
@@ -32,6 +39,7 @@ from app.observability.tracing import get_trace_id
 from app.tools.base import ToolError
 from app.tools.booking import BookingTool
 from app.tools.court import CourtTool
+from app.tools.venue import VenueTool
 
 logger = logging.getLogger("bmp_agent")
 
@@ -86,6 +94,7 @@ class BookingState(TypedDict, total=False):
     context_token: str
     trace_id: str
     slots: dict[str, Any]
+    quoted_result: dict[str, Any] | None
     idempotency_key: str
     pending_action_id: str
     last_action_id: str
@@ -95,7 +104,51 @@ class BookingState(TypedDict, total=False):
     actions: list[dict[str, Any]]
     references: list[dict[str, Any]]
     tool_calls: list[str]
+    tokens_used: int
     turn: int
+
+
+class _BookingEmptyArgs(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+class _BookingAvailabilityArgs(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    venue_id: int = Field(ge=1, description="场馆 ID，不确定时先调用 list_venues 获取")
+    date: str = Field(description="预约日期 yyyy-MM-dd")
+    start_time: str = Field(description="开始时间 HH:mm")
+    end_time: str = Field(description="结束时间 HH:mm")
+
+
+class _BookingQuoteArgs(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    venue_id: int = Field(ge=1, description="场馆 ID")
+    court_ids: list[int] = Field(min_length=1, description="要预订的场地 ID 列表")
+    date: str = Field(description="预约日期 yyyy-MM-dd")
+    start_time: str = Field(description="开始时间 HH:mm")
+    end_time: str = Field(description="结束时间 HH:mm")
+    booking_mode: str | None = Field(default=None, description="预订模式（可选，如 WHOLE/SHARE）")
+    pricing_mode: str | None = Field(default=None, description="计价模式（可选）")
+
+
+def _get_booking_tool_system_prompt(prior: dict[str, Any]) -> str:
+    now_dt = datetime.now()
+    today_str = now_dt.date().isoformat()
+    now_time_str = now_dt.strftime("%H:%M")
+    prior_desc = json.dumps(prior, ensure_ascii=False) if prior else "暂无"
+    return (
+        "你是羽擎（BMP）羽毛球场馆智能预订助手。\n"
+        f"当前系统日期为：{today_str}，当前时间为：{now_time_str}。\n"
+        f"当前会话已收集的预约要素：{prior_desc}。\n\n"
+        "【核心规则】\n"
+        "1. 金额一律由 Java 后端报价接口 `quote_booking` 计算，严禁自行估算或编造价格。\n"
+        "2. 当用户提供了场馆名称而非编号时，先调用 `list_venues` 查找对应 `venue_id`。\n"
+        "3. 当用户未指定具体场地号或想了解空场时，调用 `query_availability` 查询空余场地；若目标时段满场，可主动尝试相邻时段（前后 1~2 小时）并向用户推荐替代方案。\n"
+        "4. 一旦场馆、日期、起止时间和至少一块可用场地齐备，立即调用 `quote_booking` 获取权威报价（系统将自动弹出人工确认卡片；你没有且不可尝试跳过确认直接建单）。\n"
+        "5. 若仍有关键信息缺失，请用自然简洁的中文追问用户缺失的要素。"
+    )
 
 
 def _is_confirmation(text: str | None) -> bool:
@@ -157,11 +210,13 @@ class BookingAgent:
         model: ChatModel,
         booking_tool: BookingTool,
         court_tool: CourtTool | None = None,
+        venue_tool: VenueTool | None = None,
         checkpoint_store: AgentCheckpointStore | None = None,
     ) -> None:
         self._model = model
         self._booking_tool = booking_tool
         self._court_tool = court_tool
+        self._venue_tool = venue_tool
         self._persistent_checkpoint_store = checkpoint_store
         self._checkpointer = create_memory_checkpointer()
         builder = StateGraph(BookingState)
@@ -354,6 +409,7 @@ class BookingAgent:
         snapshot = await self._graph.aget_state(config)
         turn = int(result_state.get("turn", 1) or 1)
         tool_calls = list(result_state.get("tool_calls", []) or [])
+        tokens_used = int(result_state.get("tokens_used", 0) or 0)
 
         if snapshot.next:
             # 已在 quote_confirm 处中断，等待用户确认。
@@ -369,7 +425,7 @@ class BookingAgent:
                 requires_action=True,
                 actions=[payload],
                 references=references,
-                metadata=self._metadata(tool_calls, turn),
+                metadata=self._metadata(tool_calls, turn, tokens_used=tokens_used),
             )
 
         response = str(result_state.get("response", ""))
@@ -378,13 +434,15 @@ class BookingAgent:
             requires_action=bool(result_state.get("requires_action", False)),
             actions=list(result_state.get("actions", []) or []),
             references=list(result_state.get("references", []) or []),
-            metadata=self._metadata(tool_calls, turn),
+            metadata=self._metadata(tool_calls, turn, tokens_used=tokens_used),
         )
 
-    def _metadata(self, tool_calls: list[str], turn: int) -> AgentMetadata:
+    def _metadata(
+        self, tool_calls: list[str], turn: int, *, tokens_used: int = 0
+    ) -> AgentMetadata:
         return AgentMetadata(
             model=_MODEL_LABEL,
-            tokens_used=0,
+            tokens_used=tokens_used,
             duration_ms=0,
             tool_calls=tool_calls,
             turn=turn,
@@ -406,9 +464,30 @@ class BookingAgent:
             }
 
         message = str(state.get("message", ""))
-        merged = await self._merge_slots(message, prior)
         token = str(state.get("context_token", ""))
         trace_id = str(state.get("trace_id", "")) or get_trace_id()
+
+        # 原生 Tool Calling 路径：只暴露只读查询 + Java 报价工具，绝不暴露 create_pending。
+        # 一旦 quote_booking 成功即停止循环并交由下游 quote_confirm 节点执行人工确认中断。
+        if supports_native_tool_calling(self._model):
+            try:
+                tc_state = await self._extract_via_tool_calling(
+                    message=message,
+                    prior=prior,
+                    state=state,
+                    turn=turn,
+                    token=token,
+                    trace_id=trace_id,
+                )
+                if tc_state is not None:
+                    return tc_state
+            except Exception as exc:
+                logger.warning(
+                    "booking native tool calling failed, falling back to structured extraction: %s",
+                    exc,
+                )
+
+        merged = await self._merge_slots(message, prior)
 
         # 若基础要素齐全但场地为空，尝试自动匹配空闲场地；无空场时搜索相邻替代方案。
         if (
@@ -445,10 +524,185 @@ class BookingAgent:
         return {
             "turn": turn,
             "slots": merged,
+            "quoted_result": None,
             "phase": "ready",
             "idempotency_key": state.get("idempotency_key") or _new_idempotency_key(),
             "pending_action_id": state.get("pending_action_id") or _new_action_id(),
         }
+
+    async def _extract_via_tool_calling(
+        self,
+        *,
+        message: str,
+        prior: dict[str, Any],
+        state: BookingState,
+        turn: int,
+        token: str,
+        trace_id: str,
+    ) -> BookingState | None:
+        tools = self._build_booking_discovery_tools(token, trace_id)
+        loop_result = await run_tool_calling_loop(
+            model=self._model,
+            system_prompt=_get_booking_tool_system_prompt(prior),
+            user_message=message,
+            tools=tools,
+            max_rounds=5,
+        )
+
+        merged = dict(prior)
+        for key, value in _regex_extract(message).items():
+            if value not in (None, "", []):
+                merged[key] = value
+        partial_slots = loop_result.artifacts.get("partial_slots")
+        if isinstance(partial_slots, dict):
+            for key, value in partial_slots.items():
+                if value not in (None, "", []):
+                    merged[key] = value
+
+        quoted_payload = loop_result.artifacts.get("quoted_result")
+        quoted_slots = loop_result.artifacts.get("quoted_slots")
+        if isinstance(quoted_payload, dict) and isinstance(quoted_slots, dict):
+            merged.update(quoted_slots)
+            return {
+                "turn": turn,
+                "slots": merged,
+                "quoted_result": quoted_payload,
+                "phase": "ready",
+                "idempotency_key": state.get("idempotency_key") or _new_idempotency_key(),
+                "pending_action_id": state.get("pending_action_id") or _new_action_id(),
+                "tool_calls": loop_result.tool_calls,
+                "tokens_used": loop_result.tokens_used,
+            }
+
+        response_text = loop_result.content.strip()
+        if not response_text:
+            missing = _missing_slot(merged)
+            response_text = _SLOT_QUESTIONS[missing] if missing else "请补充或确认您的预约信息。"
+
+        return {
+            "turn": turn,
+            "slots": merged,
+            "quoted_result": None,
+            "phase": "collecting",
+            "response": response_text,
+            "requires_action": False,
+            "tool_calls": loop_result.tool_calls,
+            "tokens_used": loop_result.tokens_used,
+        }
+
+    def _build_booking_discovery_tools(
+        self, token: str, trace_id: str
+    ) -> list[RegisteredTool]:
+        tools: list[RegisteredTool] = []
+
+        if self._venue_tool is not None:
+            venue_tool = self._venue_tool
+
+            async def _list_venues(_args: _BookingEmptyArgs) -> ToolExecutionOutcome:
+                venues = await venue_tool.list_venues(
+                    context_token=token,
+                    trace_id=trace_id,
+                )
+                return ToolExecutionOutcome(
+                    content=json.dumps(
+                        [v.model_dump(mode="json") for v in venues],
+                        ensure_ascii=False,
+                    )
+                )
+
+            tools.append(
+                RegisteredTool(
+                    name="list_venues",
+                    description="查询营业中的羽毛球场馆列表（获取场馆 ID、名称、地址和营业时间）。",
+                    args_model=_BookingEmptyArgs,
+                    handler=_list_venues,
+                    progress_label="🏟️ 正在查询营业中的场馆…",
+                )
+            )
+
+        if self._court_tool is not None:
+            court_tool = self._court_tool
+
+            async def _query_avail(args: _BookingAvailabilityArgs) -> ToolExecutionOutcome:
+                d_val = date_cls.fromisoformat(args.date)
+                st_parts = args.start_time.split(":")
+                et_parts = args.end_time.split(":")
+                courts = await court_tool.query_availability(
+                    venue_id=args.venue_id,
+                    date=d_val,
+                    start_time=time_cls(int(st_parts[0]), int(st_parts[1])),
+                    end_time=time_cls(int(et_parts[0]), int(et_parts[1])),
+                    context_token=token,
+                    trace_id=trace_id,
+                )
+                return ToolExecutionOutcome(
+                    content=json.dumps(
+                        [c.model_dump(mode="json") for c in courts],
+                        ensure_ascii=False,
+                    ),
+                    artifacts={
+                        "partial_slots": {
+                            "venue_id": args.venue_id,
+                            "date": args.date,
+                            "start_time": args.start_time,
+                            "end_time": args.end_time,
+                        }
+                    },
+                )
+
+            tools.append(
+                RegisteredTool(
+                    name="query_availability",
+                    description="查询指定场馆、日期和时段的可用场地与占用情况，满场时可改查相邻时段。",
+                    args_model=_BookingAvailabilityArgs,
+                    handler=_query_avail,
+                    progress_label="🏸 正在查询空闲场地…",
+                )
+            )
+
+        async def _quote_booking(args: _BookingQuoteArgs) -> ToolExecutionOutcome:
+            quote = await self._booking_tool.quote(
+                venue_id=args.venue_id,
+                court_ids=list(args.court_ids),
+                date=args.date,
+                start_time=args.start_time,
+                end_time=args.end_time,
+                booking_mode=args.booking_mode,
+                pricing_mode=args.pricing_mode,
+                context_token=token,
+                trace_id=trace_id,
+            )
+            quote_dump = quote.model_dump(mode="json", by_alias=True)
+            quoted_slots: dict[str, Any] = {
+                "venue_id": args.venue_id,
+                "court_ids": list(args.court_ids),
+                "date": args.date,
+                "start_time": args.start_time,
+                "end_time": args.end_time,
+            }
+            if args.booking_mode:
+                quoted_slots["booking_mode"] = args.booking_mode
+            if args.pricing_mode:
+                quoted_slots["pricing_mode"] = args.pricing_mode
+            return ToolExecutionOutcome(
+                content=json.dumps(quote_dump, ensure_ascii=False),
+                artifacts={
+                    "quoted_result": quote_dump,
+                    "quoted_slots": quoted_slots,
+                },
+            )
+
+        tools.append(
+            RegisteredTool(
+                name="quote_booking",
+                description="向 Java 后端请求指定场馆、场地和时段的精确预约报价（成功后系统将弹出人工确认卡片，绝不直接建单）。",
+                args_model=_BookingQuoteArgs,
+                handler=_quote_booking,
+                progress_label="💰 正在向系统获取精确报价…",
+                stop_after_success=True,
+            )
+        )
+        return tools
 
     async def _merge_slots(self, message: str, prior: dict[str, Any]) -> dict[str, Any]:
         extracted: dict[str, Any] = {}
@@ -587,36 +841,40 @@ class BookingAgent:
         slots = dict(state.get("slots", {}))
         token = str(state.get("context_token", ""))
         trace_id = str(state.get("trace_id", "")) or get_trace_id()
+        prequoted = state.get("quoted_result")
 
-        try:
-            quote = await self._booking_tool.quote(
-                venue_id=int(slots["venue_id"]),
-                court_ids=[int(c) for c in slots["court_ids"]],
-                date=str(slots["date"]),
-                start_time=str(slots["start_time"]),
-                end_time=str(slots["end_time"]),
-                booking_mode=slots.get("booking_mode"),
-                pricing_mode=slots.get("pricing_mode"),
-                context_token=token,
-                trace_id=trace_id,
-            )
-        except ToolError as exc:
-            _, alt_msg = await self._auto_select_court_or_suggest_alternatives(
-                slots, token, trace_id
-            )
-            response_msg = (
-                f"暂时无法完成当前预约（{exc}）。\n{alt_msg}"
-                if alt_msg
-                else f"暂时无法完成预约：{exc}。请尝试更改预约时间或更换场地。"
-            )
-            return {
-                "phase": "collecting",
-                "response": response_msg,
-                "requires_action": False,
-                "tool_calls": ["quote"],
-            }
+        if isinstance(prequoted, dict) and prequoted.get("totalAmount") is not None:
+            quote_dump = prequoted
+        else:
+            try:
+                quote = await self._booking_tool.quote(
+                    venue_id=int(slots["venue_id"]),
+                    court_ids=[int(c) for c in slots["court_ids"]],
+                    date=str(slots["date"]),
+                    start_time=str(slots["start_time"]),
+                    end_time=str(slots["end_time"]),
+                    booking_mode=slots.get("booking_mode"),
+                    pricing_mode=slots.get("pricing_mode"),
+                    context_token=token,
+                    trace_id=trace_id,
+                )
+                quote_dump = quote.model_dump(mode="json", by_alias=True)
+            except ToolError as exc:
+                _, alt_msg = await self._auto_select_court_or_suggest_alternatives(
+                    slots, token, trace_id
+                )
+                response_msg = (
+                    f"暂时无法完成当前预约（{exc}）。\n{alt_msg}"
+                    if alt_msg
+                    else f"暂时无法完成预约：{exc}。请尝试更改预约时间或更换场地。"
+                )
+                return {
+                    "phase": "collecting",
+                    "response": response_msg,
+                    "requires_action": False,
+                    "tool_calls": ["quote"],
+                }
 
-        quote_dump = quote.model_dump(mode="json", by_alias=True)
         key = str(state.get("idempotency_key", ""))
         action_id = str(state.get("pending_action_id") or "") or _new_action_id()
         prompt_text = _confirmation_prompt(quote_dump)
