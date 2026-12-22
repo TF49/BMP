@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from datetime import date, time
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
@@ -173,3 +174,114 @@ async def test_dependency_health_service_disabled_and_errors() -> None:
     assert statuses["llm"] == "disabled"
     assert statuses["database"] == "disabled"
     assert statuses["redis"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_openai_adapter_boost() -> None:
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel
+
+    from app.llm.base import ModelResponseError, ModelTimeoutError
+    from app.llm.openai_adapter import OpenAICompatibleChatModel, _sanitize_schema
+    from app.llm.schemas import ChatMessage
+
+    class DummyModel(BaseModel):
+        num: int
+
+    # 1. Test _sanitize_schema
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "opt": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "sub": {
+                "type": "object",
+                "properties": {"val": {"type": "integer"}},
+                "allOf": [{"type": "object"}]
+            },
+            "items": [{"type": "object"}],
+        },
+        "definitions": {
+            "Item": {"type": "object"}
+        }
+    }
+    sanitized = _sanitize_schema(schema)
+    assert sanitized["additionalProperties"] is False
+    assert sanitized["properties"]["opt"]["type"] == ["string", "null"]
+
+    # 2. Test chat stream error & timeout
+    settings = AppSettings(openai_api_key="key", openai_base_url="http://test", openai_model="m")
+
+    timeout_mock = AsyncMock(side_effect=TimeoutError("time out"))
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=timeout_mock)),
+        beta=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=timeout_mock)))
+    )
+    model = OpenAICompatibleChatModel(settings, client=client)
+    with pytest.raises(ModelTimeoutError):
+        await model.generate([ChatMessage(role="user", content="hi")])
+
+    with pytest.raises(ModelTimeoutError):
+        await model.generate_structured([ChatMessage(role="user", content="hi")], DummyModel)
+
+    with pytest.raises(ModelTimeoutError):
+        async for _ in model.generate_stream([ChatMessage(role="user", content="hi")]):
+            pass
+
+    # empty content on chat
+    empty_mock = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=""))]))
+    client_empty = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=empty_mock)),
+        beta=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=None, content=""))])))))
+    )
+    model_empty = OpenAICompatibleChatModel(settings, client=client_empty)
+    with pytest.raises(ModelResponseError):
+        await model_empty.generate([ChatMessage(role="user", content="hi")])
+
+    with pytest.raises(ModelResponseError):
+        await model_empty.generate_structured([ChatMessage(role="user", content="hi")], DummyModel)
+
+    # stream responses path with debug event
+    class FakeStream:
+        def __aiter__(self) -> "FakeStream":
+            return self
+        async def __anext__(self) -> Any:
+            if hasattr(self, "_done"):
+                raise StopAsyncIteration
+            self._done = True
+            return SimpleNamespace(type="custom_event")
+
+    client_resp = SimpleNamespace(
+        responses=SimpleNamespace(create=AsyncMock(return_value=FakeStream()))
+    )
+    model_resp = OpenAICompatibleChatModel(settings, client=client_resp)
+    res = [c async for c in model_resp.generate_stream([ChatMessage(role="user", content="hi")])]
+    assert res == []
+
+
+def test_stream_route_boost() -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    settings = AppSettings(
+        agent_context_mode="static",
+        static_agent_context_token="dev-only-context-token",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/agent/stream",
+        json={
+            "conversation_id": "conv-stream-boost",
+            "agent_type": "booking",
+            "message": {"content": "你好"},
+        },
+        headers={"X-Agent-Context-Token": "dev-only-context-token"},
+    )
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+
+
+
+

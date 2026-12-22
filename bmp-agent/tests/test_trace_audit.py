@@ -13,12 +13,13 @@ import hmac
 import json
 import time
 import uuid
-from fastapi.testclient import TestClient
-import pytest
 
-from app.main import app
+import pytest
+from fastapi.testclient import TestClient
+
 from app.core.config import AppSettings
 from app.core.security import HmacAgentContextVerifier, VerifiedAgentContext
+from app.main import app
 
 
 @pytest.fixture
@@ -56,13 +57,13 @@ def test_hmac_agent_context_verifier_trace_preservation() -> None:
     """
     test_trace_id = f"trace_audit_{uuid.uuid4().hex[:8]}"
     secret_str = "test-secret-key-32bytes-length!!"
-    
+
     settings = AppSettings(
         agent_context_mode="signed",
         agent_context_secret=secret_str
     )
     verifier = HmacAgentContextVerifier(settings)
-    
+
     # 构造合法的 Java 对齐 HMAC Token
     now_ms = int(time.time() * 1000)
     payload_dict = {
@@ -74,21 +75,21 @@ def test_hmac_agent_context_verifier_trace_preservation() -> None:
         "issued_at": now_ms,
         "expires_at": now_ms + 60000
     }
-    
+
     payload_json = json.dumps(payload_dict, separators=(",", ":"))
     payload_bytes = payload_json.encode("utf-8")
-    
+
     sig_bytes = hmac.new(secret_str.encode("utf-8"), payload_bytes, hashlib.sha256).digest()
-    
+
     token = (
         base64.urlsafe_b64encode(payload_bytes).decode("utf-8").rstrip("=")
         + "."
         + base64.urlsafe_b64encode(sig_bytes).decode("utf-8").rstrip("=")
     )
-    
+
     # 执行验签
     verified_context: VerifiedAgentContext = verifier.verify(token, test_trace_id)
-    
+
     assert verified_context.trace_id == test_trace_id, "上下文解密后 Trace ID 必须匹配"
     assert verified_context.user_id == "1001"
     assert verified_context.role == "VENUE_MANAGER"

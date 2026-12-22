@@ -10,22 +10,23 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as time_cls
 from typing import Any, Literal
-
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.base import AgentMetadata, AgentResult
 from app.agents.sse_utils import sse_json
 from app.llm.base import ChatModel
-
 from app.llm.schemas import ChatMessage
 from app.memory.checkpoint import AgentCheckpointStore
 from app.memory.session import Session
 from app.observability.tracing import get_trace_id
 from app.tools.analytics import AnalyticsResult, AnalyticsTool
 from app.tools.base import ToolError, ToolPermissionError
+from app.tools.court import CourtTool
+from app.tools.venue import VenueTool
 
 logger = logging.getLogger("bmp_agent.analytics")
 
@@ -44,11 +45,12 @@ class AnalyticsIntentResult(BaseModel):
         "finance_trend",
         "revenue_breakdown",
         "venue_comparison",
+        "court_availability",
         "chitchat",
         "out_of_scope",
     ] = Field(
         default="overview",
-        description="用户意图分类：overview(总览), booking_trend(预约趋势), court_heatmap(利用率热力图), finance_trend(财务趋势), revenue_breakdown(收入构成), venue_comparison(场馆对比), chitchat(问候/自我介绍/模型功能问答), out_of_scope(无关问题)",
+        description="用户意图分类：overview(总览), booking_trend(预约趋势), court_heatmap(利用率热力图), finance_trend(财务趋势), revenue_breakdown(收入构成), venue_comparison(场馆对比), court_availability(实时场地空闲与占用查询), chitchat(问候/自我介绍/模型功能问答), out_of_scope(无关问题)",
     )
     start_date: str | None = Field(default=None, description="开始日期 yyyy-MM-dd")
     end_date: str | None = Field(default=None, description="结束日期 yyyy-MM-dd")
@@ -72,10 +74,12 @@ def _get_intent_system_prompt() -> str:
         "- finance_trend: 财务收支、支出走势、净收益\n"
         "- revenue_breakdown: 业务收入构成、占比、分类来源\n"
         "- venue_comparison: 各场馆对比、多场馆横向比较\n"
+        "- court_availability: 查询实时空闲场地、当前/今日哪些场地是空闲的、场地空闲与占用情况实时快照（如“帮我查一下当前哪些场地是空闲的”、“查空闲场地”、“现在有哪些场地是空的”、“今晚有哪些空场”等）\n"
         "- chitchat: 问候招呼（如“你好”、“在吗”）、自我介绍询问（如“你是什么模型”、“你是谁”、“你能干什么”）、身份确认\n"
-        "- out_of_scope: 完全无关的提问（如“天气怎么样”、“帮我写一段代码”等）\n\n"
+        "- out_of_scope: 完全无关的提问（如“天气怎么样”、“帮我写一段代码”等），以及需要直接支付或创建订单的预订写操作（如“我要支付订场”、“帮我建一个预约单”等）。\n\n"
+        "重要：若用户仅询问实时场地空闲或当前场地占用情况，请准确判定为 court_availability 意图；若用户明确要求直接扣款/建单支付，请判定为 out_of_scope，并在 chitchat_response 字段中友好说明我是经营分析助手，支持实时空闲状态与经营数据查询，若需完成支付建单请前往【场地预订】功能或切换至【智能预订助手】。\n\n"
         "当 intent 为 chitchat 或 out_of_scope 时，请在 chitchat_response 字段中生成一段亲切专业的自然语言回复，"
-        "自我介绍为“羽毛球场馆经营分析助手”，并告知用户您可以提供经营总览、预约趋势、利用率热力图、财务收支及场馆对比分析。"
+        "自我介绍为“羽毛球场馆经营分析助手”，并告知用户您可以提供实时空闲场地查询、经营总览、预约趋势、利用率热力图、财务收支及场馆对比分析。"
     )
 
 
@@ -85,10 +89,14 @@ class AnalyticsAgent:
     def __init__(
         self,
         analytics_tool: AnalyticsTool,
+        court_tool: CourtTool | None = None,
+        venue_tool: VenueTool | None = None,
         model: ChatModel | None = None,
         checkpoint_store: AgentCheckpointStore | None = None,
     ) -> None:
         self._analytics_tool = analytics_tool
+        self._court_tool = court_tool
+        self._venue_tool = venue_tool
         self._model = model
         self._checkpoint_store = checkpoint_store
 
@@ -106,7 +114,7 @@ class AnalyticsAgent:
         turn = 1
         if self._checkpoint_store is not None and session.thread_id:
             try:
-                state = await self._checkpoint_store.get(session.thread_id)
+                state = await self._checkpoint_store.load_state(session.thread_id)
                 if state and isinstance(state, dict):
                     turn = int(state.get("turn", 0)) + 1
             except Exception as e:
@@ -175,6 +183,15 @@ class AnalyticsAgent:
                     end_date=end_date,
                 )
                 formatted_response, actions = self._format_agent_output(intent, res)
+            elif intent == "court_availability":
+                tool_calls.append("query_availability")
+                formatted_response, actions = await self._handle_court_availability(
+                    context_token=ctx_token,
+                    trace_id=trace_id,
+                    start_date=start_date,
+                    venue_id=venue_id,
+                    message=message,
+                )
             else:  # default overview
                 tool_calls.append("get_overview")
                 res = await self._analytics_tool.get_overview(
@@ -204,7 +221,7 @@ class AnalyticsAgent:
         # 保存轮次
         if self._checkpoint_store is not None and session.thread_id:
             try:
-                await self._checkpoint_store.put(session.thread_id, {"turn": turn})
+                await self._checkpoint_store.save_state(session.thread_id, {"turn": turn})
             except Exception as e:
                 logger.warning("failed to save checkpoint state: %s", e)
 
@@ -282,32 +299,45 @@ class AnalyticsAgent:
                         context_token=ctx_token, trace_id=trace_id,
                         start_date=start_date, end_date=end_date, venue_id=venue_id,
                     )
+                    formatted_response, actions = self._format_agent_output(intent, res)
                 elif intent == "court_heatmap":
                     res = await self._analytics_tool.get_court_heatmap(
                         context_token=ctx_token, trace_id=trace_id,
                         start_date=start_date, end_date=end_date, venue_id=venue_id,
                     )
+                    formatted_response, actions = self._format_agent_output(intent, res)
                 elif intent == "finance_trend":
                     res = await self._analytics_tool.get_finance_trend(
                         context_token=ctx_token, trace_id=trace_id,
                         start_date=start_date, end_date=end_date, venue_id=venue_id,
                     )
+                    formatted_response, actions = self._format_agent_output(intent, res)
                 elif intent == "revenue_breakdown":
                     res = await self._analytics_tool.get_revenue_breakdown(
                         context_token=ctx_token, trace_id=trace_id,
                         start_date=start_date, end_date=end_date, venue_id=venue_id,
                     )
+                    formatted_response, actions = self._format_agent_output(intent, res)
                 elif intent == "venue_comparison":
                     res = await self._analytics_tool.get_venue_comparison(
                         context_token=ctx_token, trace_id=trace_id,
                         start_date=start_date, end_date=end_date,
+                    )
+                    formatted_response, actions = self._format_agent_output(intent, res)
+                elif intent == "court_availability":
+                    formatted_response, actions = await self._handle_court_availability(
+                        context_token=ctx_token,
+                        trace_id=trace_id,
+                        start_date=start_date,
+                        venue_id=venue_id,
+                        message=message,
                     )
                 else:  # overview
                     res = await self._analytics_tool.get_overview(
                         context_token=ctx_token, trace_id=trace_id,
                         start_date=start_date, end_date=end_date, venue_id=venue_id,
                     )
-                formatted_response, actions = self._format_agent_output(intent, res)
+                    formatted_response, actions = self._format_agent_output(intent, res)
             except ToolPermissionError:
                 formatted_response = (
                     "❌ **访问拒绝**：权限不足。\n\n"
@@ -338,7 +368,7 @@ class AnalyticsAgent:
     async def delete_thread(self, thread_id: str) -> None:
         if self._checkpoint_store is not None and thread_id:
             try:
-                await self._checkpoint_store.delete(thread_id)
+                await self._checkpoint_store.delete_thread(thread_id)
             except Exception as e:
                 logger.warning("failed to delete thread checkpoint: %s", e)
 
@@ -375,9 +405,18 @@ class AnalyticsAgent:
         self, message: str
     ) -> tuple[str, str | None, str | None, int | None, str | None]:
         msg = message.lower()
+        chitchat_response: str | None = None
 
         # Intent detection
-        if any(k in msg for k in ["对比", "比较", "横向", "各场馆"]):
+        if any(k in msg for k in ["空闲", "空场", "哪些场地是空", "查场地", "空闲场地"]):
+            intent = "court_availability"
+        elif any(k in msg for k in ["预订场地", "订场", "订场地", "我要订场地", "立即建单"]):
+            intent = "out_of_scope"
+            chitchat_response = (
+                "我是羽毛球场馆经营分析助手 📊，主要为您提供实时空闲场地查询、经营总览、预约趋势、场地利用率热力图等宏观经营数据分析。\n\n"
+                "如需直接提交预约订单或支付，请前往系统【场地预订】页面或在上方切换至【智能预订助手】。"
+            )
+        elif any(k in msg for k in ["对比", "比较", "横向", "各场馆"]):
             intent = "venue_comparison"
         elif any(k in msg for k in ["热力图", "利用率", "高峰", "繁忙时段", "时段"]):
             intent = "court_heatmap"
@@ -408,8 +447,7 @@ class AnalyticsAgent:
         else:
             intent = "out_of_scope"
 
-        chitchat_response = None
-        if intent in ("chitchat", "out_of_scope"):
+        if chitchat_response is None and intent in ("chitchat", "out_of_scope"):
             chitchat_response = (
                 "你好！我是羽毛球场馆经营分析助手 📊\n\n"
                 "您可以向我询问：\n"
@@ -503,7 +541,7 @@ class AnalyticsAgent:
         # 4. 图表表达说明
         actions: list[dict[str, Any]] = []
         if result.charts:
-            for i, chart in enumerate(result.charts):
+            for chart in result.charts:
                 if chart.empty:
                     lines.append(f"ℹ️ **图表提示**：{chart.empty_text or '当前暂无相关经营数据'}")
                 else:
@@ -527,3 +565,152 @@ class AnalyticsAgent:
                 )
 
         return "\n".join(lines), actions
+
+    async def _handle_court_availability(
+        self,
+        *,
+        context_token: str,
+        trace_id: str,
+        start_date: str | None,
+        venue_id: int | None,
+        message: str,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        if self._court_tool is None:
+            return (
+                "⚠️ 场地可用性查询服务暂未配置或就绪，请前往【场地预订】功能页面查看实时场地排期。",
+                [],
+            )
+
+        target_date = date.today()
+        if start_date:
+            try:
+                target_date = date.fromisoformat(start_date)
+            except Exception:
+                pass
+
+        now_dt = datetime.now()
+        cur_hour = now_dt.hour
+        start_h = max(8, min(21, cur_hour))
+        end_h = min(23, start_h + 2)
+        start_time = time_cls(start_h, 0)
+        end_time = time_cls(end_h, 0)
+
+        # 尝试从消息中抽取具体时间，例如 19:00 或 19:00-21:00
+        time_matches = re.findall(r"(\d{1,2}:\d{2})", message)
+        if time_matches:
+            try:
+                p0 = [int(x) for x in time_matches[0].split(":")]
+                start_time = time_cls(p0[0], p0[1])
+                if len(time_matches) >= 2:
+                    p1 = [int(x) for x in time_matches[1].split(":")]
+                    end_time = time_cls(p1[0], p1[1])
+                else:
+                    end_time = time_cls(min(23, p0[0] + 2), p0[1])
+            except Exception:
+                pass
+        elif "晚上" in message or "今晚" in message:
+            start_time = time_cls(19, 0)
+            end_time = time_cls(21, 0)
+        elif "下午" in message:
+            start_time = time_cls(14, 0)
+            end_time = time_cls(16, 0)
+        elif "上午" in message:
+            start_time = time_cls(9, 0)
+            end_time = time_cls(11, 0)
+
+        # 确定场馆 ID 与名称
+        target_venue_id = venue_id
+        venue_name = ""
+        if self._venue_tool is not None:
+            try:
+                venues = await self._venue_tool.list_venues(
+                    context_token=context_token,
+                    trace_id=trace_id,
+                )
+                if venues:
+                    if target_venue_id is not None:
+                        matched = next((v for v in venues if v.venue_id == target_venue_id), None)
+                        if matched:
+                            venue_name = matched.venue_name
+                    else:
+                        target_venue_id = venues[0].venue_id
+                        venue_name = venues[0].venue_name
+            except Exception as e:
+                logger.warning("failed to fetch venues for court availability: %s", e)
+
+        if target_venue_id is None:
+            target_venue_id = 1
+
+        try:
+            courts = await self._court_tool.query_availability(
+                venue_id=target_venue_id,
+                date=target_date,
+                start_time=start_time,
+                end_time=end_time,
+                context_token=context_token,
+                trace_id=trace_id,
+            )
+        except ToolPermissionError:
+            return (
+                "❌ **访问拒绝**：权限不足，您无权查询该场馆的实时场地状态。",
+                [],
+            )
+        except ToolError as exc:
+            if "营业时间" in exc.message:
+                return (
+                    f"ℹ️ **场馆营业提示**：当前时段（{start_time.strftime('%H:%M')}-{end_time.strftime('%H:%M')}）非场馆营业时间。\n\n"
+                    f"建议查询营业时段（如 09:00 - 22:00）的空闲场地排期。",
+                    [],
+                )
+            return f"⚠️ 场地可用性查询失败：{exc.message}", []
+        except Exception as exc:
+            logger.warning("query_availability generic error: %s", exc)
+            return f"⚠️ 查询场地可用性时发生异常：{exc}", []
+
+        if not courts:
+            return (
+                f"## 🏸 场地实时空闲与占用情况\n\n"
+                f"- **查询场馆**：`{venue_name or f'{target_venue_id}号场馆'}`\n"
+                f"- **查询时段**：`{target_date.isoformat()} {start_time.strftime('%H:%M')} - {end_time.strftime('%H:%M')}`\n\n"
+                f"ℹ️ 该场馆在当前时段暂无场地数据或未配置场地。",
+                [],
+            )
+
+        free_courts = [c for c in courts if c.available]
+        busy_courts = [c for c in courts if not c.available]
+        total = len(courts)
+        free_count = len(free_courts)
+        busy_count = len(busy_courts)
+        free_rate = (free_count / total * 100) if total > 0 else 0.0
+
+        time_slot_desc = f"{target_date.isoformat()} {start_time.strftime('%H:%M')} - {end_time.strftime('%H:%M')}"
+        lines: list[str] = [
+            "## 🏸 场地实时空闲与占用情况\n",
+            f"- **查询场馆**：`{venue_name or f'{target_venue_id}号场馆'}`",
+            f"- **查询时段**：`{time_slot_desc}`\n",
+        ]
+
+        if free_courts:
+            lines.append(f"### 🟢 当前空闲场地（共 {free_count} 块，随时可订）")
+            for c in free_courts:
+                c_name = c.court_name or f"{c.court_id}号场地"
+                price_str = f"¥{c.price_per_hour:.2f}/时" if c.price_per_hour is not None else "标准计费"
+                lines.append(f"- **{c_name}**（{c.court_code or '标准场'}）— {price_str}")
+            lines.append("")
+        else:
+            lines.append("### 🔴 当前时段所有场地均已约满（暂无空闲场地）\n")
+
+        if busy_courts:
+            lines.append(f"### 🔴 当前在用 / 已预约场地（共 {busy_count} 块）")
+            busy_names = [c.court_name or f"{c.court_id}号场地" for c in busy_courts]
+            lines.append(f"- {', '.join(busy_names)}")
+            lines.append("")
+
+        lines.append("### 📊 实时场态统计指标")
+        lines.append(f"- **总场地数**：`{total}` 块")
+        lines.append(f"- **空闲场地**：`{free_count}` 块 | **实时空闲率**：`{free_rate:.1f}%`")
+        lines.append(f"- **在用场地**：`{busy_count}` 块 | **实时利用率**：`{(100 - free_rate):.1f}%`\n")
+
+        lines.append("> 💡 **预订指引**：如需预订上述空闲场地，可前往【场地预订】功能，或在顶部切换至【智能预订助手】直接通过自然语言完成核价与建单。")
+
+        return "\n".join(lines), []

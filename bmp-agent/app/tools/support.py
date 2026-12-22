@@ -1,7 +1,7 @@
 """场馆客服 Tool：封装 Java `/api/agent-tools/support/...` 接口。"""
 
 import uuid
-from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.tools.client import JavaToolClient
@@ -104,9 +104,9 @@ class SupportTool:
         }
         data = await self._client.post(
             path,
+            json=body,
             context_token=context_token,
             trace_id=trace_id,
             idempotency_key=key,
-            json_body=body,
         )
         return SupportHandoffResult.model_validate(data)

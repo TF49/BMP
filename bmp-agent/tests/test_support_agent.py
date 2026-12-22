@@ -12,6 +12,7 @@ from app.knowledge import (
     KnowledgeRetriever,
     KnowledgeStore,
 )
+from app.llm.schemas import ChatResult
 from app.memory.session import Session
 from app.tools.support import (
     BusinessHoursInfo,
@@ -85,7 +86,7 @@ async def test_knowledge_retriever_basic(knowledge_components) -> None:
 @pytest.mark.asyncio
 async def test_knowledge_versioning_and_rollback(knowledge_components) -> None:
     store, _, manager = knowledge_components
-    
+
     # 修改一个文档
     store.add_document({
         "doc_id": "doc_venue_intro_v1",
@@ -96,7 +97,7 @@ async def test_knowledge_versioning_and_rollback(knowledge_components) -> None:
         "content": "修改测试：全新升级为12片国际赛级羽毛球场。",
     })
     manager.commit_version("v1.1.0", "升级为 12 片场地")
-    
+
     # 验证新内容
     doc = store.get_document("doc_venue_intro_v1")
     assert doc is not None
@@ -164,6 +165,48 @@ async def test_support_agent_money_dispute_handoff(mock_support_tool, knowledge_
     assert "人工客服转接单" in result.response
     assert "handoff_12345" in result.response
     assert "create_human_handoff" in result.metadata.tool_calls
+
+
+@pytest.mark.asyncio
+async def test_support_agent_with_llm_rag_synthesis(mock_support_tool, knowledge_components, session_fixture) -> None:
+    _, retriever, _ = knowledge_components
+
+    # Test 1: model returns synthesized text without footer -> footer automatically appended
+    mock_model = AsyncMock()
+    mock_model.generate.return_value = ChatResult(
+        content="为您查询到，提前24小时取消预约扣除20%手续费。",
+        model="gpt-5.5",
+        input_tokens=12,
+        output_tokens=30,
+    )
+    agent = SupportAgent(support_tool=mock_support_tool, knowledge_retriever=retriever, model=mock_model)
+    res = await agent.process(session_fixture, "取消预约退款手续费是多少？")
+    assert "提前24小时取消预约" in res.response
+    assert "来源标题" in res.response
+    assert res.metadata.tokens_used == 42
+
+    # Test 2: model already includes footer
+    mock_model.generate.return_value = ChatResult(
+        content="提前退款扣费规则如下。\n来源标题：退款规则\n文档版本：v1\n更新时间：2025-01-01",
+        model="gpt-5.5",
+        input_tokens=10,
+        output_tokens=20,
+    )
+    res2 = await agent.process(session_fixture, "退款扣多少？")
+    assert "提前退款扣费规则" in res2.response
+    assert res2.metadata.tokens_used == 30
+
+    # Test 3: model fails -> fallback to raw content
+    mock_model.generate.side_effect = RuntimeError("model timeout")
+    res3 = await agent.process(session_fixture, "退款怎么退？")
+    assert "来源标题" in res3.response
+    assert "退款" in res3.response
+
+    # Test 4: delete_thread
+    mock_ckpt = AsyncMock()
+    agent_ckpt = SupportAgent(support_tool=mock_support_tool, knowledge_retriever=retriever, checkpoint_store=mock_ckpt)
+    await agent_ckpt.delete_thread("thread-1")
+    mock_ckpt.delete_thread.assert_awaited_once_with("thread-1")
 
 
 def test_evals_jsonl_validity() -> None:

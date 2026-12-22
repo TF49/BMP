@@ -1,9 +1,10 @@
 """知识版本控制与历史记录管理。"""
 
 from typing import Any
+
 from pydantic import BaseModel, ConfigDict
 
-from app.knowledge.store import DocumentItem, KnowledgeStore
+from app.knowledge.store import KnowledgeStore
 
 
 class KnowledgeVersionRecord(BaseModel):
@@ -25,7 +26,6 @@ class KnowledgeManager:
 
     def commit_version(self, version_tag: str, description: str) -> KnowledgeVersionRecord:
         """提交当前知识库快照为一个新版本。"""
-        import time
         from datetime import datetime
 
         docs = self._store.list_documents()

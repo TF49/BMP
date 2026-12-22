@@ -395,14 +395,30 @@ public class AgentAnalyticsToolServiceImpl implements AgentAnalyticsToolService 
     }
 
     private DateRange resolveDateRange(String startDate, String endDate) {
-        LocalDate end = (endDate != null && !endDate.isBlank()) ? LocalDate.parse(endDate.trim()) : LocalDate.now();
-        LocalDate start = (startDate != null && !startDate.isBlank()) ? LocalDate.parse(startDate.trim()) : end.minusDays(6);
+        LocalDate now = LocalDate.now();
+        LocalDate end = safeParseDate(endDate, now);
+        LocalDate start = safeParseDate(startDate, end.minusDays(6));
         if (start.isAfter(end)) {
             LocalDate tmp = start;
             start = end;
             end = tmp;
         }
         return new DateRange(start, end);
+    }
+
+    private LocalDate safeParseDate(String dateStr, LocalDate defaultVal) {
+        if (dateStr == null || dateStr.isBlank() || "null".equalsIgnoreCase(dateStr.trim())) {
+            return defaultVal;
+        }
+        try {
+            String trimmed = dateStr.trim();
+            if (trimmed.length() >= 10 && trimmed.charAt(4) == '-' && trimmed.charAt(7) == '-') {
+                return LocalDate.parse(trimmed.substring(0, 10));
+            }
+            return LocalDate.parse(trimmed);
+        } catch (Exception e) {
+            return defaultVal;
+        }
     }
 
     private BigDecimal safeBigDecimal(Object obj) {

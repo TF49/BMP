@@ -1,6 +1,7 @@
 import os
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -177,3 +178,100 @@ async def test_live_model_connection() -> None:
     model = OpenAICompatibleChatModel(settings)
 
     assert await model.health_check() is True
+
+
+class FakeStreamIter:
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+
+    def __aiter__(self) -> "FakeStreamIter":
+        return self
+
+    async def __anext__(self) -> Any:
+        if not self._items:
+            raise StopAsyncIteration
+        return self._items.pop(0)
+
+
+async def test_chat_client_generate() -> None:
+    chat_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="chat reply"))],
+        model="test-chat",
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=AsyncMock(return_value=chat_resp)
+            )
+        ),
+        beta=SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(parse=AsyncMock())
+            )
+        ),
+    )
+    model = OpenAICompatibleChatModel(model_settings(), client=client)
+    res = await model.generate([ChatMessage(role="user", content="hello")])
+    assert res.content == "chat reply"
+    assert res.input_tokens == 10
+    assert res.output_tokens == 5
+
+
+async def test_chat_client_generate_structured_parse() -> None:
+    parse_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(parsed=SimpleSchema(value="parsed_val"), content=None))]
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=AsyncMock())
+        ),
+        beta=SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(parse=AsyncMock(return_value=parse_resp))
+            )
+        ),
+    )
+    model = OpenAICompatibleChatModel(model_settings(), client=client)
+    res = await model.generate_structured([ChatMessage(role="user", content="req")], SimpleSchema)
+    assert res.value == "parsed_val"
+
+
+async def test_chat_client_generate_structured_fallback() -> None:
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=AsyncMock(
+                    return_value=SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content='{"value":"from_fb"}'))]
+                    )
+                )
+            )
+        ),
+        beta=SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(parse=AsyncMock(side_effect=RuntimeError("parse not supported")))
+            )
+        ),
+    )
+    model = OpenAICompatibleChatModel(model_settings(), client=client)
+    res = await model.generate_structured([ChatMessage(role="user", content="req")], SimpleSchema)
+    assert res.value == "from_fb"
+
+
+async def test_chat_client_generate_stream() -> None:
+    stream_chunks = [
+        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hello "))]),
+        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="world"))]),
+    ]
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=AsyncMock(return_value=FakeStreamIter(stream_chunks))
+            )
+        )
+    )
+    model = OpenAICompatibleChatModel(model_settings(), client=client)
+    chunks = [c async for c in model.generate_stream([ChatMessage(role="user", content="hi")])]
+    assert chunks == ["hello ", "world"]
+

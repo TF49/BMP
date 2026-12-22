@@ -177,6 +177,23 @@ class PostgresSessionStore:
     def processing_lock(self, session: Session) -> AbstractAsyncContextManager[None]:
         return self._processing_locks.setdefault(session.conversation_id, asyncio.Lock())
 
+    async def delete(
+        self,
+        conversation_id: str,
+        context: VerifiedAgentContext,
+    ) -> bool:
+        async with self._creation_lock:
+            async with self._session_factory() as db:
+                row = await self._find(db, conversation_id)
+                if row is None:
+                    return False
+                if row.user_id != context.user_id:
+                    raise SessionAccessError()
+                await self._expire_row(db, row)
+                await db.commit()
+                self._processing_locks.pop(conversation_id, None)
+                return True
+
     async def purge_expired_sessions(self) -> int:
         """主动删除所有已过期的会话行，供后台定时任务调用。
 

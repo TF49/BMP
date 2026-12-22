@@ -33,7 +33,6 @@ from app.tools.court import CourtTool
 from app.tools.support import SupportTool
 from app.tools.venue import VenueTool
 
-
 logger = logging.getLogger("bmp_agent")
 
 
@@ -110,6 +109,8 @@ def _build_agent_runtime(
             )
             analytics_agent = AnalyticsAgent(
                 analytics_tool=AnalyticsTool(runtime_tool_client),
+                court_tool=CourtTool(runtime_tool_client),
+                venue_tool=VenueTool(runtime_tool_client),
                 model=chat_model,
                 checkpoint_store=checkpoint_store,
             )

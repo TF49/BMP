@@ -1,8 +1,8 @@
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Annotated, Any, AsyncIterator, Literal, cast
-
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import StreamingResponse
@@ -13,7 +13,7 @@ from app.core.exceptions import AgentException
 from app.core.health import HealthService
 from app.core.ratelimit import InMemoryRateLimiter
 from app.core.replay import ReplayGuard
-from app.core.security import AgentContextVerifier
+from app.core.security import AgentContextVerifier, VerifiedAgentContext
 from app.memory.session import Session, SessionStore
 from app.observability.tracing import get_trace_id
 
@@ -26,17 +26,15 @@ router = APIRouter()
 # 公共鉴权 / 限流辅助
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _authorize_and_prepare(
+async def _verify_and_rate_limit(
     request: Request,
-    payload: ProcessRequest,
     context_token: str | None,
-) -> tuple[Any, Session]:
-    """执行鉴权、重放防护、限流，返回 (agent, session)。
-    若校验失败则抛出 AgentException。
-    """
+    *,
+    scope: str,
+    operation: str,
+) -> VerifiedAgentContext:
+    """执行短期签名上下文验签、防重放声明与分层限流。"""
     verifier: AgentContextVerifier = request.app.state.context_verifier
-    store: SessionStore = request.app.state.session_store
-    agent: Agent = _resolve_agent(request, payload.agent_type)
     limiter: InMemoryRateLimiter = request.app.state.rate_limiter
     replay_guard: ReplayGuard = request.app.state.replay_guard
     trace_id = get_trace_id()
@@ -45,7 +43,7 @@ async def _authorize_and_prepare(
     claimed = await replay_guard.claim(
         nonce=context.nonce,
         expires_at_ms=context.expires_at,
-        scope="process",
+        scope=scope,
     )
     if not claimed:
         raise AgentException(status_code=401, message="agent context token has already been used")
@@ -55,7 +53,7 @@ async def _authorize_and_prepare(
         f"ip:{client_ip}",
         f"user:{context.user_id}",
         f"route:{request.method}:{request.url.path}",
-        "operation:agent-process",
+        f"operation:{operation}",
     )
     for key in rate_limit_keys:
         if hasattr(limiter, "atry_acquire"):
@@ -68,7 +66,25 @@ async def _authorize_and_prepare(
                 message="rate limit exceeded",
                 data={"retry_after_seconds": decision.retry_after_seconds, "retryable": True},
             )
+    return context
 
+
+async def _authorize_and_prepare(
+    request: Request,
+    payload: ProcessRequest,
+    context_token: str | None,
+) -> tuple[Any, Session]:
+    """执行鉴权、重放防护、限流，返回 (agent, session)。
+    若校验失败则抛出 AgentException。
+    """
+    store: SessionStore = request.app.state.session_store
+    agent: Agent = _resolve_agent(request, payload.agent_type)
+    context = await _verify_and_rate_limit(
+        request,
+        context_token,
+        scope="process",
+        operation="agent-process",
+    )
     session = await store.get_or_create(payload.conversation_id, context, payload.agent_type)
     return agent, session
 
@@ -100,8 +116,46 @@ async def process_message(
     trace_id = get_trace_id()
 
     async with store.processing_lock(session):
-        result = await agent.process(session, payload.message.content, context_token=context_token)
+        if payload.action is not None:
+            if not hasattr(agent, "process_action"):
+                raise AgentException(status_code=409, message="当前助手不支持动作确认操作")
+            result = await agent.process_action(
+                session,
+                payload.action.model_dump(exclude_none=True),
+                message=payload.message.content,
+                context_token=context_token,
+            )
+        else:
+            result = await agent.process(
+                session, payload.message.content, context_token=context_token
+            )
     return ApiResponse(code=200, message="success", data=result, trace_id=trace_id)
+
+
+@router.delete(
+    "/api/v1/agent/conversations/{conversation_id}",
+    response_model=ApiResponse[dict[str, bool]],
+)
+async def delete_conversation(
+    conversation_id: str,
+    request: Request,
+    context_token: Annotated[str | None, Header(alias="X-Agent-Context-Token")] = None,
+) -> ApiResponse[dict[str, bool]]:
+    """删除本人会话并同步清理 Checkpoint 与内存状态。"""
+    store: SessionStore = request.app.state.session_store
+    context = await _verify_and_rate_limit(
+        request,
+        context_token,
+        scope="delete",
+        operation="agent-delete",
+    )
+    deleted = await store.delete(conversation_id, context)
+    return ApiResponse(
+        code=200,
+        message="success",
+        data={"deleted": deleted},
+        trace_id=get_trace_id(),
+    )
 
 
 @router.post("/api/v1/agent/stream")

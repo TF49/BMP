@@ -1,5 +1,6 @@
 package com.badminton.bmp.modules.agent.client.impl;
 
+import com.badminton.bmp.common.exception.BusinessException;
 import com.badminton.bmp.common.exception.ServiceUnavailableException;
 import com.badminton.bmp.modules.agent.client.AgentServiceClient;
 import com.badminton.bmp.modules.agent.config.AgentProperties;
@@ -16,6 +17,7 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -66,13 +68,34 @@ public class RestAgentServiceClient implements AgentServiceClient {
     @Override
     public AgentResponseVO process(String conversationId, AgentType agentType, String content,
                                    String messageId, AgentContext context) {
+        Map<String, Object> body = buildBody(conversationId, agentType, content, messageId, null);
+        return executeProcess(conversationId, body, context);
+    }
+
+    @Override
+    public AgentResponseVO processAction(String conversationId, AgentType agentType,
+                                         String actionId, String decision, String remark,
+                                         String messageId, AgentContext context) {
+        String trimmedRemark = (remark != null && !remark.isBlank()) ? remark.trim() : null;
+        String content = ("confirm".equalsIgnoreCase(decision) ? "确认" : "取消")
+                + (trimmedRemark != null ? " " + trimmedRemark : "");
+        Map<String, Object> action = new LinkedHashMap<>();
+        action.put("action_id", actionId);
+        action.put("decision", decision.toLowerCase());
+        if (trimmedRemark != null) {
+            action.put("remark", trimmedRemark);
+        }
+        Map<String, Object> body = buildBody(conversationId, agentType, content, messageId, action);
+        return executeProcess(conversationId, body, context);
+    }
+
+    private AgentResponseVO executeProcess(String conversationId, Map<String, Object> body, AgentContext context) {
         if (!circuitBreaker.allowRequest()) {
             // 熔断打开：快速失败并静态降级，不再打通下游，避免拖垮主服务。
             log.warn("Agent 熔断已打开，快速失败, traceId={}", context.traceId());
             throw new ServiceUnavailableException("智能助手繁忙，请稍后重试");
         }
         String token = signer.sign(context);
-        Map<String, Object> body = buildBody(conversationId, agentType, content, messageId);
 
         JsonNode root;
         try {
@@ -84,8 +107,19 @@ public class RestAgentServiceClient implements AgentServiceClient {
                     .body(body)
                     .retrieve()
                     .body(JsonNode.class);
+        } catch (RestClientResponseException e) {
+            int status = e.getStatusCode().value();
+            if (e.getStatusCode().is4xxClientError()) {
+                // 4xx 为客户端/业务状态拒绝（如 409 动作冲突、400 参数校验、403 越权），不计入熔断故障。
+                String message = extractErrorMessage(e.getResponseBodyAsString(), status);
+                log.info("FastAPI 返回业务状态码 {}, traceId={}: {}", status, context.traceId(), message);
+                throw new BusinessException(status, message);
+            }
+            circuitBreaker.recordFailure();
+            log.warn("调用 FastAPI 返回 5xx ({}), traceId={}: {}", status, context.traceId(), e.getMessage());
+            throw new ServiceUnavailableException("智能助手暂时不可用，请稍后重试");
         } catch (RestClientException e) {
-            // 连接失败、超时或非 2xx，统一降级为可重试的服务不可用，避免暴露内部细节。
+            // 连接失败、超时等网络错误，统一降级为可重试的服务不可用，避免暴露内部细节。
             circuitBreaker.recordFailure();
             log.warn("调用 FastAPI 失败, traceId={}: {}", context.traceId(), e.getMessage());
             throw new ServiceUnavailableException("智能助手暂时不可用，请稍后重试");
@@ -101,8 +135,31 @@ public class RestAgentServiceClient implements AgentServiceClient {
         }
     }
 
+    private String extractErrorMessage(String responseBody, int status) {
+        if (responseBody != null && !responseBody.isBlank()) {
+            try {
+                JsonNode node = objectMapper.readTree(responseBody);
+                String msg = text(node, "message");
+                if (msg != null && !msg.isBlank()) {
+                    return msg;
+                }
+            } catch (Exception ignored) {
+                // 忽略解析异常，回退到状态码默认提示
+            }
+        }
+        return switch (status) {
+            case 400 -> "请求参数不合法";
+            case 401 -> "会话认证已失效，请重新发起";
+            case 403 -> "无权执行当前操作";
+            case 409 -> "当前动作已处理或已失效，请勿重复提交";
+            case 429 -> "请求过于频繁，请稍后重试";
+            default -> "智能助手请求被拒绝";
+        };
+    }
+
     private Map<String, Object> buildBody(String conversationId, AgentType agentType,
-                                          String content, String messageId) {
+                                          String content, String messageId,
+                                          Map<String, Object> action) {
         Map<String, Object> message = new LinkedHashMap<>();
         message.put("content", content);
         if (messageId != null && !messageId.isBlank()) {
@@ -113,6 +170,9 @@ public class RestAgentServiceClient implements AgentServiceClient {
         // Python 侧 AgentType 使用小写字符串枚举值。
         body.put("agent_type", agentType.name().toLowerCase());
         body.put("message", message);
+        if (action != null && !action.isEmpty()) {
+            body.put("action", action);
+        }
         return body;
     }
 
@@ -172,6 +232,14 @@ public class RestAgentServiceClient implements AgentServiceClient {
                     .retrieve()
                     .toBodilessEntity();
             circuitBreaker.recordSuccess();
+        } catch (RestClientResponseException e) {
+            if (e.getStatusCode().is4xxClientError()) {
+                log.info("删除 FastAPI 会话返回 {}, conversationId={}, traceId={}",
+                        e.getStatusCode().value(), conversationId, context.traceId());
+                return;
+            }
+            circuitBreaker.recordFailure();
+            log.warn("删除 FastAPI 会话失败, conversationId={}, traceId={}: {}", conversationId, context.traceId(), e.getMessage());
         } catch (RestClientException e) {
             circuitBreaker.recordFailure();
             log.warn("删除 FastAPI 会话失败, conversationId={}, traceId={}: {}", conversationId, context.traceId(), e.getMessage());

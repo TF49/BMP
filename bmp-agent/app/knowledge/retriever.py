@@ -1,9 +1,8 @@
 """RAG 知识检索器：包含向量/TF-IDF/余弦相似度/关键词混合检索与阈值筛选。"""
 
-import math
 import re
-from typing import Any
-from pydantic import BaseModel, ConfigDict, Field
+
+from pydantic import BaseModel, ConfigDict
 
 from app.knowledge.store import DocumentChunk, KnowledgeStore
 
@@ -34,7 +33,7 @@ class KnowledgeRetriever:
         for chunk in chunks:
             text = f"{chunk.title} {chunk.category} {chunk.content}"
             doc_tokens = self._tokenize(text)
-            
+
             # 基础 Jaccard / 词频余弦计算
             score = self._compute_similarity(query_tokens, doc_tokens, query, chunk)
             if score >= threshold:
@@ -66,7 +65,7 @@ class KnowledgeRetriever:
 
         q_set = set(query_tokens)
         d_set = set(doc_tokens)
-        
+
         intersection = q_set.intersection(d_set)
         if not intersection:
             return 0.0

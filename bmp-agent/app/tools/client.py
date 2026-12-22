@@ -52,6 +52,7 @@ class JavaToolClient:
         self._breaker = breaker or CircuitBreaker()
         self._client = client or httpx.AsyncClient(
             base_url=settings.java_tool_base_url,
+            trust_env=False,
             timeout=httpx.Timeout(
                 connect=settings.tool_connect_timeout_seconds,
                 read=settings.tool_read_timeout_seconds,
@@ -204,7 +205,14 @@ class JavaToolClient:
                 "agent tool returned error status",
                 extra={"trace_id": trace_id, "status_code": response.status_code},
             )
-            raise error_for_status(response.status_code)
+            msg = None
+            try:
+                body = response.json()
+                if isinstance(body, dict) and body.get("message"):
+                    msg = str(body["message"])
+            except Exception:
+                pass
+            raise error_for_status(response.status_code, message=msg)
 
         try:
             envelope = response.json()
@@ -221,6 +229,10 @@ class JavaToolClient:
                 "agent tool returned business error",
                 extra={"trace_id": trace_id, "code": code},
             )
-            raise error_for_status(int(code) if isinstance(code, int) else 502)
+            java_msg = envelope.get("message")
+            raise error_for_status(
+                int(code) if isinstance(code, int) else 502,
+                message=str(java_msg) if java_msg else None,
+            )
 
         return envelope.get("data")

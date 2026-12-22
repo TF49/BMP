@@ -9,8 +9,9 @@ from typing import Any
 from app.agents.base import AgentMetadata, AgentResult
 from app.agents.sse_utils import sse_json
 from app.agents.support.prompts import INJECTION_KEYWORDS, SYSTEM_PROMPT
-from app.knowledge import KnowledgeRetriever, KnowledgeStore, SearchResult
+from app.knowledge import KnowledgeRetriever
 from app.llm.base import ChatModel
+from app.llm.schemas import ChatMessage
 from app.memory.checkpoint import AgentCheckpointStore
 from app.memory.session import Session
 from app.observability.tracing import get_trace_id
@@ -51,7 +52,7 @@ class SupportAgent:
         turn = 1
         if self._checkpoint_store is not None and session.thread_id:
             try:
-                state = await self._checkpoint_store.get(session.thread_id)
+                state = await self._checkpoint_store.load_state(session.thread_id)
                 if state and isinstance(state, dict):
                     turn = int(state.get("turn", 0)) + 1
             except Exception as e:
@@ -59,6 +60,7 @@ class SupportAgent:
 
         tool_calls: list[str] = []
         references: list[dict[str, Any]] = []
+        tokens_used = 0
 
         # 1. 安全防御：提示词注入与敏感信息检测
         if self._is_security_violation(message):
@@ -168,14 +170,48 @@ class SupportAgent:
                     )
                 else:
                     best = search_results[0].chunk
-                    response_text = (
-                        f"{best.content}\n\n"
-                        f"---\n"
+                    source_footer = (
+                        f"\n\n---\n"
                         f"📌 **知识来源**：\n"
                         f"- 来源标题：{best.title}\n"
                         f"- 文档版本：{best.version}\n"
                         f"- 更新时间：{best.updated_at}"
                     )
+
+                    synthesized: str | None = None
+                    if self._model is not None:
+                        try:
+                            context_blocks = "\n\n".join(
+                                f"【知识片段 {i+1}】(来源: {sr.chunk.title})\n{sr.chunk.content}"
+                                for i, sr in enumerate(search_results)
+                            )
+                            user_prompt = (
+                                f"用户咨询问题：{message}\n\n"
+                                f"以下是系统检索到的知识库官方资料：\n{context_blocks}\n\n"
+                                f"请依据上述知识库资料回答用户问题。要求回答亲切、专业、准确，不要捏造未提及的事实。"
+                            )
+                            llm_resp = await self._model.generate([
+                                ChatMessage(role="system", content=SYSTEM_PROMPT),
+                                ChatMessage(role="user", content=user_prompt),
+                            ])
+                            if llm_resp.content and llm_resp.content.strip():
+                                content = llm_resp.content.strip()
+                                tokens_used = (llm_resp.input_tokens or 0) + (llm_resp.output_tokens or 0)
+                                if "来源标题" not in content:
+                                    synthesized = content + source_footer
+                                else:
+                                    synthesized = content
+                        except Exception as exc:
+                            logger.warning(
+                                "support agent llm rag synthesis failed, falling back to raw chunk: %s",
+                                exc,
+                            )
+
+                    if synthesized:
+                        response_text = synthesized
+                    else:
+                        response_text = f"{best.content}{source_footer}"
+
                     for sr in search_results:
                         c = sr.chunk
                         references.append({
@@ -196,7 +232,7 @@ class SupportAgent:
         # 保存 checkpoint 轮次
         if self._checkpoint_store is not None and session.thread_id:
             try:
-                await self._checkpoint_store.put(
+                await self._checkpoint_store.save_state(
                     session.thread_id,
                     {"turn": turn, "last_intent": intent},
                 )
@@ -212,7 +248,7 @@ class SupportAgent:
             references=references,
             metadata=AgentMetadata(
                 model=_MODEL_LABEL,
-                tokens_used=0,
+                tokens_used=tokens_used,
                 duration_ms=duration,
                 tool_calls=tool_calls,
                 turn=turn,
@@ -221,7 +257,7 @@ class SupportAgent:
 
     async def delete_thread(self, thread_id: str) -> None:
         if self._checkpoint_store is not None:
-            await self._checkpoint_store.delete(thread_id)
+            await self._checkpoint_store.delete_thread(thread_id)
 
     async def process_stream(
         self,
@@ -289,7 +325,23 @@ class SupportAgent:
     def _detect_intent(self, message: str) -> str:
         msg = message.lower()
         # 1. 资金争议/明确请求转人工
-        if any(k in msg for k in ["转人工", "人工客服", "人工服务", "扣错钱", "重复扣款", "资金争议"]):
+        if any(
+            k in msg
+            for k in [
+                "转人工",
+                "人工客服",
+                "客服人工",
+                "人工服务",
+                "人工电话",
+                "扣错钱",
+                "重复扣款",
+                "重复扣",
+                "多扣",
+                "扣款异常",
+                "资金争议",
+                "退款争议",
+            ]
+        ):
             return "handoff"
         # 2. 实时价格查询
         if any(k in msg for k in ["价格", "收费", "价目表", "多少钱"]) and any(k in msg for k in ["实时", "现在", "当前", "目前"]):

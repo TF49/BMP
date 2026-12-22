@@ -105,6 +105,20 @@ class InMemorySessionStore:
                 extra={"exception_type": type(exc).__name__},
             )
 
+    async def delete(
+        self,
+        conversation_id: str,
+        context: VerifiedAgentContext,
+    ) -> bool:
+        async with self._creation_lock:
+            session = self._sessions.get(conversation_id)
+            if session is None:
+                return False
+            if session.user_id != context.user_id:
+                raise SessionAccessError()
+            await self._remove_expired(conversation_id)
+            return True
+
     def processing_lock(self, session: Session) -> AbstractAsyncContextManager[None]:
         return self._processing_locks[session.conversation_id]
 
@@ -122,5 +136,11 @@ class SessionStore(Protocol):
         context: VerifiedAgentContext,
         agent_type: AgentType,
     ) -> Session: ...
+
+    async def delete(
+        self,
+        conversation_id: str,
+        context: VerifiedAgentContext,
+    ) -> bool: ...
 
     def processing_lock(self, session: Session) -> AbstractAsyncContextManager[None]: ...

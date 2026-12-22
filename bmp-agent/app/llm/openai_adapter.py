@@ -30,30 +30,18 @@ class OpenAICompatibleChatModel:
         )
 
     async def generate(self, messages: Sequence[ChatMessage]) -> ChatResult:
-        return await self._complete(messages)
+        if hasattr(self._client, "chat"):
+            return await self._complete_chat(messages)
+        return await self._complete_via_responses(messages)
 
     async def generate_structured[T: BaseModel](
         self,
         messages: Sequence[ChatMessage],
         response_model: type[T],
     ) -> T:
-        # 针对第三方中转站的 /v1/responses 接口设为 strict: False，
-        # 避免中转在上游计算 Pushdown Automaton 强约束语法时挂起卡死（响应时间由 60s+ 降至 5s）。
-        # strict=True 要求 schema 中每个 object 必须包含 additionalProperties: false，
-        # 而 Pydantic 默认生成的 schema 不含该字段，会导致中转站返回 400 invalid_json_schema 错误。
-        raw_schema = response_model.model_json_schema()
-        clean_schema = _sanitize_schema(raw_schema)
-        schema_format: dict[str, object] = {
-            "type": "json_schema",
-            "name": response_model.__name__,
-            "schema": clean_schema,
-            "strict": False,
-        }
-        result = await self._complete(messages, response_format=schema_format)
-        try:
-            return response_model.model_validate_json(result.content)
-        except (ValidationError, ValueError) as exc:
-            raise ModelResponseError("structured response validation failed") from exc
+        if hasattr(self._client, "chat"):
+            return await self._structured_via_chat(messages, response_model)
+        return await self._structured_via_responses(messages, response_model)
 
     async def health_check(self) -> bool:
         result = await self.generate([ChatMessage(role="user", content="Reply with OK.")])
@@ -61,19 +49,149 @@ class OpenAICompatibleChatModel:
 
     async def generate_stream(self, messages: Sequence[ChatMessage]) -> AsyncIterator[str]:
         """真流式文本生成：逐 token chunk 向上层 yield，避免等待全量响应。"""
-        async for chunk in self._complete_stream(messages):
-            yield chunk
+        if hasattr(self._client, "chat"):
+            async for chunk in self._complete_stream_chat(messages):
+                yield chunk
+        else:
+            async for chunk in self._complete_stream_responses(messages):
+                yield chunk
 
-    async def _complete(
+    async def _complete_chat(self, messages: Sequence[ChatMessage]) -> ChatResult:
+        """调用标准的 OpenAI /v1/chat/completions 接口。"""
+        messages_payload: Any = [message.model_dump() for message in messages]
+        try:
+            resp = await self._client.chat.completions.create(
+                model=self._settings.openai_model,
+                messages=messages_payload,
+            )
+        except (APITimeoutError, TimeoutError) as exc:
+            logger.warning("LLM chat completion request timed out: %s", exc)
+            raise ModelTimeoutError() from exc
+        except Exception as exc:
+            logger.exception("LLM chat completion request failed: %s", exc)
+            raise ModelProviderError() from exc
+
+        choice = resp.choices[0] if resp.choices else None
+        content = choice.message.content if choice and choice.message else None
+        if not isinstance(content, str) or not content.strip():
+            raise ModelResponseError("model returned an empty response")
+
+        usage = getattr(resp, "usage", None)
+        return ChatResult(
+            content=content.strip(),
+            model=str(getattr(resp, "model", self._settings.openai_model)),
+            input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
+            output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+        )
+
+    async def _structured_via_chat[T: BaseModel](
+        self,
+        messages: Sequence[ChatMessage],
+        response_model: type[T],
+    ) -> T:
+        """优先使用 beta.chat.completions.parse 进行标准结构化提取，失败时降级到 json_object。"""
+        messages_payload: Any = [message.model_dump() for message in messages]
+        try:
+            resp = await self._client.beta.chat.completions.parse(
+                model=self._settings.openai_model,
+                messages=messages_payload,
+                response_format=response_model,
+            )
+            parsed = resp.choices[0].message.parsed if resp.choices and resp.choices[0].message else None
+            if parsed is not None:
+                return parsed
+            raw = (resp.choices[0].message.content or "").strip()
+            if not raw:
+                raise ModelResponseError("model returned an empty response")
+            return response_model.model_validate_json(raw)
+        except ModelResponseError:
+            raise
+        except (APITimeoutError, TimeoutError) as exc:
+            logger.warning("LLM structured request timed out: %s", exc)
+            raise ModelTimeoutError() from exc
+        except (ValidationError, ValueError) as exc:
+            logger.warning("LLM structured validation failed: %s", exc)
+            raise ModelResponseError("structured response validation failed") from exc
+        except Exception as exc:
+            logger.warning("beta.chat.completions.parse failed (%s), attempting json_object fallback", exc)
+            try:
+                json_format: Any = {"type": "json_object"}
+                resp = await self._client.chat.completions.create(
+                    model=self._settings.openai_model,
+                    messages=messages_payload,
+                    response_format=json_format,
+                )
+                choice = resp.choices[0] if resp.choices else None
+                content = choice.message.content if choice and choice.message else None
+                if not isinstance(content, str) or not content.strip():
+                    raise ModelResponseError("model returned an empty response")
+                return response_model.model_validate_json(content.strip())
+            except ModelResponseError:
+                raise
+            except (APITimeoutError, TimeoutError) as exc_fb:
+                logger.warning("LLM fallback structured request timed out: %s", exc_fb)
+                raise ModelTimeoutError() from exc_fb
+            except (ValidationError, ValueError) as exc_fb:
+                logger.warning("LLM fallback validation failed: %s", exc_fb)
+                raise ModelResponseError("structured response validation failed") from exc_fb
+            except Exception as exc_fb:
+                logger.exception("LLM structured request completely failed: %s", exc_fb)
+                raise ModelProviderError() from exc_fb
+
+    async def _complete_stream_chat(
+        self,
+        messages: Sequence[ChatMessage],
+    ) -> AsyncIterator[str]:
+        """调用 /v1/chat/completions 的流式接口（stream=True）。"""
+        messages_payload: Any = [message.model_dump() for message in messages]
+        try:
+            stream: Any = await self._client.chat.completions.create(
+                model=self._settings.openai_model,
+                messages=messages_payload,
+                stream=True,
+            )
+            async for chunk in stream:
+                delta = (
+                    chunk.choices[0].delta.content
+                    if chunk.choices and chunk.choices[0].delta
+                    else None
+                )
+                if isinstance(delta, str) and delta:
+                    yield delta
+        except (APITimeoutError, TimeoutError) as exc:
+            logger.warning("LLM stream request timed out: %s", exc)
+            raise ModelTimeoutError() from exc
+        except Exception as exc:
+            logger.exception("LLM stream request failed: %s", exc)
+            raise ModelProviderError() from exc
+
+    async def _structured_via_responses[T: BaseModel](
+        self,
+        messages: Sequence[ChatMessage],
+        response_model: type[T],
+    ) -> T:
+        raw_schema = response_model.model_json_schema()
+        clean_schema = _sanitize_schema(raw_schema)
+        schema_format: dict[str, object] = {
+            "type": "json_schema",
+            "name": response_model.__name__,
+            "schema": clean_schema,
+            "strict": True,
+        }
+        result = await self._complete_via_responses(messages, response_format=schema_format)
+        try:
+            return response_model.model_validate_json(result.content)
+        except (ValidationError, ValueError) as exc:
+            raise ModelResponseError("structured response validation failed") from exc
+
+    async def _complete_via_responses(
         self,
         messages: Sequence[ChatMessage],
         *,
         response_format: dict[str, object] | None = None,
     ) -> ChatResult:
-        """非流式调用 /v1/responses，等待完整响应后返回。"""
+        """非流式调用 /v1/responses，等待完整响应后返回。兼容 FakeClient 单元测试。"""
         messages_payload = [message.model_dump() for message in messages]
-
-        # 使用中转站要求的 /v1/responses 端点
         request: dict[str, Any] = {
             "model": self._settings.openai_model,
             "input": messages_payload,
@@ -100,17 +218,11 @@ class OpenAICompatibleChatModel:
             output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
         )
 
-    async def _complete_stream(
+    async def _complete_stream_responses(
         self,
         messages: Sequence[ChatMessage],
     ) -> AsyncIterator[str]:
-        """调用 /v1/responses 的流式接口（stream=True），逐 chunk yield 增量文本。
-
-        Responses API 流式事件结构（openai-python >= 1.x）：
-        - event.delta  → 增量文本字符串（主要路径）
-        注意：event.output_text 是全量累积文本，不可用作增量 fallback。
-        未知事件类型会记录 debug 日志但不中断流。
-        """
+        """调用 /v1/responses 流式接口。"""
         messages_payload = [message.model_dump() for message in messages]
         request: dict[str, Any] = {
             "model": self._settings.openai_model,
@@ -124,7 +236,6 @@ class OpenAICompatibleChatModel:
                 if isinstance(delta, str) and delta:
                     yield delta
                 else:
-                    # 记录未知事件类型，便于调试新版 SDK 的事件结构变化
                     event_type = getattr(event, "type", type(event).__name__)
                     logger.debug("_complete_stream: skipping event type=%s", event_type)
         except (APITimeoutError, TimeoutError) as exc:

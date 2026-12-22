@@ -63,14 +63,24 @@ class AgentControllerTest {
     }
 
     @Test
-    void confirmAndRejectActionThrowsNotImplementedYet() {
-        when(gatewayService.confirmAction(any(), any(), any())).thenThrow(new BusinessException(501, "动作确认功能尚未开放"));
-        when(gatewayService.rejectAction(any(), any(), any())).thenThrow(new BusinessException(501, "动作拒绝功能尚未开放"));
+    void confirmAndRejectActionDelegateToGatewayService() {
+        AgentResponseVO confirmed = new AgentResponseVO();
+        confirmed.setConversationId("conv_booking_123");
+        confirmed.setResponse("已创建待支付预约");
 
-        BusinessException ex1 = assertThrows(BusinessException.class, () -> controller.confirmAction("conv_1", "act_1", null));
-        assertEquals(501, ex1.getCode());
+        AgentResponseVO rejected = new AgentResponseVO();
+        rejected.setConversationId("conv_booking_123");
+        rejected.setResponse("已取消本次预约");
 
-        BusinessException ex2 = assertThrows(BusinessException.class, () -> controller.rejectAction("conv_1", "act_1", null));
-        assertEquals(501, ex2.getCode());
+        when(gatewayService.confirmAction(eq("conv_booking_123"), eq("act_1"), any())).thenReturn(confirmed);
+        when(gatewayService.rejectAction(eq("conv_booking_123"), eq("act_1"), any())).thenReturn(rejected);
+
+        Result<AgentResponseVO> confirmResult = controller.confirmAction("conv_booking_123", "act_1", null);
+        assertEquals(200, confirmResult.getCode());
+        assertEquals("已创建待支付预约", confirmResult.getData().getResponse());
+
+        Result<AgentResponseVO> rejectResult = controller.rejectAction("conv_booking_123", "act_1", null);
+        assertEquals(200, rejectResult.getCode());
+        assertEquals("已取消本次预约", rejectResult.getData().getResponse());
     }
 }

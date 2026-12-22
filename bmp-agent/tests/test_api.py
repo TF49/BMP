@@ -504,3 +504,79 @@ async def test_process_tool_command_uses_shared_java_client(
     assert captured["headers"]["X-Agent-Service-Token"] == "service-token"
     assert response.json()["data"]["metadata"]["tool_calls"] == ["list_venues"]
     assert response.json()["data"]["references"][0]["venue_id"] == 3
+
+
+async def test_delete_conversation_enforces_ownership_and_clears_state(
+    test_settings: AppSettings,
+) -> None:
+    app = create_app(test_settings)
+    app.state.context_verifier = MappingContextVerifier(
+        {
+            "token-u1": verified_context("user-1"),
+            "token-u2": verified_context("user-2"),
+        }
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. user-1 建立会话
+        first = await client.post(
+            "/api/v1/agent/process",
+            headers={"X-Agent-Context-Token": "token-u1"},
+            json=process_payload(conversation_id="conv-del-1", content="hello"),
+        )
+        assert first.status_code == 200
+        assert first.json()["data"]["metadata"]["turn"] == 1
+
+        # 2. user-2 跨用户删除 -> 403
+        forbidden = await client.delete(
+            "/api/v1/agent/conversations/conv-del-1",
+            headers={"X-Agent-Context-Token": "token-u2"},
+        )
+        assert forbidden.status_code == 403
+
+        # 3. user-1 删除本人会话 -> 200 deleted=True
+        deleted = await client.delete(
+            "/api/v1/agent/conversations/conv-del-1",
+            headers={"X-Agent-Context-Token": "token-u1"},
+        )
+        assert deleted.status_code == 200
+        assert deleted.json()["data"]["deleted"] is True
+
+        # 4. 重复删除不存在的会话 -> 200 deleted=False
+        deleted_again = await client.delete(
+            "/api/v1/agent/conversations/conv-del-1",
+            headers={"X-Agent-Context-Token": "token-u1"},
+        )
+        assert deleted_again.status_code == 200
+        assert deleted_again.json()["data"]["deleted"] is False
+
+        # 5. 重新发消息时轮次从 1 重新开始（旧 Checkpoint 已清理）
+        restarted = await client.post(
+            "/api/v1/agent/process",
+            headers={"X-Agent-Context-Token": "token-u1"},
+            json=process_payload(conversation_id="conv-del-1", content="hello again"),
+        )
+        assert restarted.status_code == 200
+        assert restarted.json()["data"]["metadata"]["turn"] == 1
+
+
+async def test_process_action_rejects_unsupported_agent_with_409(
+    test_settings: AppSettings,
+) -> None:
+    app = create_app(test_settings)
+    payload = {
+        "conversation_id": "conv-action-unsupported",
+        "agent_type": "booking",
+        "message": {"content": "确认", "message_id": "msg-act-1"},
+        "action": {"action_id": "act_123", "decision": "confirm"},
+    }
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/agent/process",
+            headers={"X-Agent-Context-Token": "test-context-token"},
+            json=payload,
+        )
+
+    assert response.status_code == 409
+

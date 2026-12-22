@@ -69,12 +69,13 @@ class ToolUnavailableError(ToolError):
         super().__init__(status_code=503, message=message)
 
 
-def error_for_status(status_code: int) -> ToolError:
+def error_for_status(status_code: int, message: str | None = None) -> ToolError:
     """根据下游返回的状态码构造对应领域异常。
 
     409 Conflict 表示下游仍在正常响应但存在冲突（如幂等 key 重复），归为
     ToolUnavailableError 而非 ToolValidationError，以便上层采用可重试策略。
     未显式映射的其他 4xx 归为校验错误，5xx 归为不可用错误。
+    若提供了具体的业务错误信息 message，优先保留业务错误信息。
     """
     mapping: dict[int, type[ToolError]] = {
         400: ToolValidationError,
@@ -87,7 +88,7 @@ def error_for_status(status_code: int) -> ToolError:
     }
     exc_type = mapping.get(status_code)
     if exc_type is not None:
-        return exc_type()
+        return exc_type(message=message) if message else exc_type()
     if 500 <= status_code < 600:
-        return ToolUnavailableError()
-    return ToolValidationError()
+        return ToolUnavailableError(message=message) if message else ToolUnavailableError()
+    return ToolValidationError(message=message) if message else ToolValidationError()

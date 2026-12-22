@@ -16,7 +16,7 @@ from app.tools.analytics import (
     AnalyticsScope,
     AnalyticsTool,
 )
-from app.tools.base import ToolPermissionError, ToolError
+from app.tools.base import ToolError, ToolPermissionError
 
 
 @pytest.fixture
@@ -181,6 +181,66 @@ async def test_analytics_agent_with_llm_model(
     assert "AI经营分析助手" in res.response
     mock_llm.generate_structured.assert_called_once()
     mock_analytics_tool.get_overview.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_analytics_agent_court_availability_intent(
+    mock_analytics_tool: AsyncMock, session_fixture: Session
+) -> None:
+    from decimal import Decimal
+
+    from app.tools.court import CourtAvailability, CourtTool
+    from app.tools.venue import VenueSummary, VenueTool
+
+    mock_court_tool = AsyncMock(spec=CourtTool)
+    mock_court_tool.query_availability.return_value = [
+        CourtAvailability(
+            court_id=1,
+            court_code="C01",
+            court_name="1号场地",
+            venue_id=1,
+            billing_type="STANDARD",
+            price_per_hour=Decimal("50.00"),
+            available=True,
+            date="2026-10-11",
+            start_time="19:00",
+            end_time="21:00",
+        ),
+        CourtAvailability(
+            court_id=2,
+            court_code="C02",
+            court_name="2号场地",
+            venue_id=1,
+            billing_type="STANDARD",
+            price_per_hour=Decimal("50.00"),
+            available=False,
+            date="2026-10-11",
+            start_time="19:00",
+            end_time="21:00",
+        ),
+    ]
+
+    mock_venue_tool = AsyncMock(spec=VenueTool)
+    mock_venue_tool.list_venues.return_value = [
+        VenueSummary(
+            venue_id=1,
+            venue_name="羽毛球中心1号馆",
+            status=1,
+        )
+    ]
+
+    agent = AnalyticsAgent(
+        analytics_tool=mock_analytics_tool,
+        court_tool=mock_court_tool,
+        venue_tool=mock_venue_tool,
+    )
+
+    res = await agent.process(session_fixture, "帮我查一下当前哪些场地是空闲的", context_token="ctx")
+    assert "场地实时空闲与占用情况" in res.response
+    assert "1号场地" in res.response
+    assert "空闲" in res.response
+    assert "query_availability" in res.metadata.tool_calls
+    mock_court_tool.query_availability.assert_called_once()
 
 
 def test_evals_jsonl_validity() -> None:

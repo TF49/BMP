@@ -1,5 +1,6 @@
 package com.badminton.bmp.config;
 
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -44,8 +45,9 @@ public class SecurityConfig {
             .addFilterBefore(agentToolAuthenticationFilter, JwtAuthenticationFilter.class)
             // 配置权限控制规则
             .authorizeHttpRequests(authz -> authz
-                // WebSocket 握手放行，鉴权在 STOMP CONNECT 阶段由 WebSocketAuthInterceptor 完成
-                .requestMatchers("/ws", "/ws/**").permitAll()
+                // WebSocket 握手放行（含 Web SockJS `/ws` 与小程序原生 `/ws-native`），
+                // 鉴权在 STOMP CONNECT 阶段由 WebSocketAuthInterceptor 完成
+                .requestMatchers("/ws", "/ws/**", "/ws-native", "/ws-native/**").permitAll()
                 // Agent Tool 接口不走前端 JWT，鉴权由 AgentToolAuthenticationFilter 完成
                 .requestMatchers("/api/agent-tools/**").permitAll()
                 // 允许匿名：登录、注册、刷新Token
@@ -62,6 +64,19 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.GET, "/api/site/overview").permitAll()
                 // 其余 /api/auth 及其他接口需要认证
                 .anyRequest().authenticated()
+            )
+            // 异常处理：区分未登录/凭证失效 (401) 与角色权限不足 (403)
+            .exceptionHandling(exceptions -> exceptions
+                .authenticationEntryPoint((request, response, authException) -> {
+                    response.setContentType("application/json;charset=UTF-8");
+                    response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                    response.getWriter().write("{\"code\":401,\"message\":\"未登录或登录已过期，请重新登录\",\"data\":null}");
+                })
+                .accessDeniedHandler((request, response, accessDeniedException) -> {
+                    response.setContentType("application/json;charset=UTF-8");
+                    response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                    response.getWriter().write("{\"code\":403,\"message\":\"权限不足，无法访问该资源\",\"data\":null}");
+                })
             );
         
         return http.build();

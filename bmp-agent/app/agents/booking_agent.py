@@ -10,8 +10,11 @@
 import logging
 import re
 from collections.abc import AsyncIterator
-from datetime import date as date_cls, datetime, time as time_cls
+from datetime import date as date_cls
+from datetime import datetime
+from datetime import time as time_cls
 from typing import Any, TypedDict, cast
+from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -20,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.base import AgentMetadata, AgentResult
 from app.agents.sse_utils import sse_json
+from app.core.exceptions import AgentException
 from app.llm.base import ChatModel
 from app.llm.schemas import ChatMessage
 from app.memory.checkpoint import AgentCheckpointStore, create_memory_checkpointer
@@ -27,7 +31,7 @@ from app.memory.session import Session
 from app.observability.tracing import get_trace_id
 from app.tools.base import ToolError
 from app.tools.booking import BookingTool
-from app.tools.court import CourtAvailability, CourtTool
+from app.tools.court import CourtTool
 
 logger = logging.getLogger("bmp_agent")
 
@@ -48,12 +52,17 @@ _DECLINE_KEYWORDS = ("取消", "不用", "算了", "否", "no", "cancel")
 
 
 def _get_extract_system_prompt() -> str:
-    today_str = datetime.now().date().isoformat()
+    now_dt = datetime.now()
+    today_str = now_dt.date().isoformat()
+    now_time_str = now_dt.strftime("%H:%M")
     return (
         "你是羽毛球场馆预约助手的槽位抽取器。请从用户消息中抽取预约要素，"
         "只输出 JSON，不要计算任何价格。未提及的字段填 null，场地编号用整数数组。"
         "日期格式 yyyy-MM-dd，时间格式 HH:mm。"
-        f"当前系统日期为：{today_str}。若用户提及“明天”、“后天”、“这周六”等相对日期，"
+        f"当前系统日期为：{today_str}，当前时间为：{now_time_str}。"
+        f"若用户提及“当前”、“现在”，日期填 {today_str}，start_time 可填当前时间 {now_time_str}，"
+        "若未提及结束时间，end_time 默认顺延 1-2 小时；"
+        f"若用户提及“明天”、“后天”、“这周六”等相对日期，"
         f"请基于系统日期 {today_str} 准确计算为具体的 yyyy-MM-dd 日期。"
     )
 
@@ -78,6 +87,8 @@ class BookingState(TypedDict, total=False):
     trace_id: str
     slots: dict[str, Any]
     idempotency_key: str
+    pending_action_id: str
+    last_action_id: str
     phase: str  # collecting | ready | created | cancelled
     response: str
     requires_action: bool
@@ -102,11 +113,18 @@ def _regex_extract(message: str) -> dict[str, Any]:
     date_match = re.search(r"(\d{4}-\d{1,2}-\d{1,2})", message)
     if date_match:
         found["date"] = date_match.group(1)
+    elif "当前" in message or "现在" in message or "今天" in message:
+        found["date"] = datetime.now().date().isoformat()
+
     times = re.findall(r"(\d{1,2}:\d{2})", message)
     if times:
         found["start_time"] = times[0]
         if len(times) >= 2:
             found["end_time"] = times[1]
+    elif "当前" in message or "现在" in message:
+        now_dt = datetime.now()
+        found["start_time"] = now_dt.strftime("%H:%M")
+        found["end_time"] = f"{min(23, now_dt.hour + 2):02d}:{now_dt.minute:02d}"
     venue_match = re.search(r"(?:场馆|venue)\s*(\d+)", message, re.IGNORECASE)
     if venue_match:
         found["venue_id"] = int(venue_match.group(1))
@@ -162,6 +180,60 @@ class BookingAgent:
         await self._checkpointer.adelete_thread(thread_id)
         if self._persistent_checkpoint_store is not None:
             await self._persistent_checkpoint_store.delete_thread(thread_id)
+
+    async def extract_slots(
+        self, message: str, prior: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """公开的槽位抽取入口（供评测与测试直接复用核心提取逻辑）。"""
+        return await self._merge_slots(message, prior or {})
+
+    async def process_action(
+        self,
+        session: Session,
+        action: dict[str, Any],
+        message: str = "",
+        context_token: str | None = None,
+    ) -> AgentResult:
+        """处理结构化动作确认/拒绝请求（强校验 action_id 并支持幂等回放）。"""
+        config = RunnableConfig(configurable={"thread_id": session.thread_id})
+        trace_id = get_trace_id()
+        token = context_token or ""
+        incoming_action_id = str(action.get("action_id", "")).strip()
+        decision = str(action.get("decision", "")).strip().lower()
+        remark = action.get("remark")
+
+        snapshot = await self._graph.aget_state(config)
+        if snapshot.next:
+            pending_payload = _interrupt_payload_from_snapshot(snapshot)
+            expected_action_id = pending_payload.get("action_id")
+            if expected_action_id and incoming_action_id != str(expected_action_id):
+                raise AgentException(status_code=409, message="待确认动作标识不匹配或已过期")
+            resume_payload: dict[str, Any] = {
+                "action_id": incoming_action_id,
+                "decision": decision,
+                "remark": remark,
+            }
+            result_state = await self._graph.ainvoke(
+                Command(
+                    resume=resume_payload,
+                    update={
+                        "context_token": token,
+                        "trace_id": trace_id,
+                        "message": message or decision,
+                    },
+                ),
+                config=config,
+            )
+            return await self._build_result(config, result_state)
+
+        values = snapshot.values if isinstance(snapshot.values, dict) else {}
+        if incoming_action_id and values.get("last_action_id") == incoming_action_id:
+            phase = values.get("phase")
+            if (phase == "created" and decision == "confirm") or (
+                phase == "cancelled" and decision == "reject"
+            ):
+                return await self._build_result(config, values)
+        raise AgentException(status_code=409, message="当前会话没有待处理的确认动作或动作已失效")
 
     async def process(
         self, session: Session, message: str, context_token: str | None = None
@@ -219,7 +291,7 @@ class BookingAgent:
         else:
             yield sse_json({"type": "progress", "content": "🏸 正在理解您的预约意图…"})
 
-        input_data: dict[str, Any] | Command
+        input_data: Any
         if awaiting_confirmation:
             input_data = Command(
                 resume=message,
@@ -375,6 +447,7 @@ class BookingAgent:
             "slots": merged,
             "phase": "ready",
             "idempotency_key": state.get("idempotency_key") or _new_idempotency_key(),
+            "pending_action_id": state.get("pending_action_id") or _new_action_id(),
         }
 
     async def _merge_slots(self, message: str, prior: dict[str, Any]) -> dict[str, Any]:
@@ -545,39 +618,59 @@ class BookingAgent:
 
         quote_dump = quote.model_dump(mode="json", by_alias=True)
         key = str(state.get("idempotency_key", ""))
+        action_id = str(state.get("pending_action_id") or "") or _new_action_id()
+        prompt_text = _confirmation_prompt(quote_dump)
         payload: dict[str, Any] = {
+            "action_id": action_id,
             "type": "confirm_booking",
-            "prompt": _confirmation_prompt(quote_dump),
+            "title": "请确认场地预约报价",
+            "description": prompt_text,
+            "prompt": prompt_text,
             "quote": quote_dump,
             "idempotency_key": key,
         }
 
         decision = interrupt(payload)
 
-        if not _is_confirmation(decision if isinstance(decision, str) else str(decision)):
+        confirmed = False
+        remark: str | None = None
+        if isinstance(decision, dict):
+            confirmed = str(decision.get("decision", "")).lower() == "confirm"
+            raw_remark = decision.get("remark")
+            if isinstance(raw_remark, str) and raw_remark.strip():
+                remark = raw_remark.strip()
+        else:
+            confirmed = _is_confirmation(decision if isinstance(decision, str) else str(decision))
+
+        if not confirmed:
             return {
                 "phase": "cancelled",
+                "last_action_id": action_id,
                 "response": "已为您取消本次预约，未产生任何订单。",
                 "requires_action": False,
                 "tool_calls": ["quote"],
             }
 
         try:
-            result = await self._booking_tool.create_pending(
-                venue_id=int(slots["venue_id"]),
-                court_ids=[int(c) for c in slots["court_ids"]],
-                date=str(slots["date"]),
-                start_time=str(slots["start_time"]),
-                end_time=str(slots["end_time"]),
-                booking_mode=slots.get("booking_mode"),
-                pricing_mode=slots.get("pricing_mode"),
-                idempotency_key=key,
-                context_token=token,
-                trace_id=trace_id,
-            )
+            create_kwargs: dict[str, Any] = {
+                "venue_id": int(slots["venue_id"]),
+                "court_ids": [int(c) for c in slots["court_ids"]],
+                "date": str(slots["date"]),
+                "start_time": str(slots["start_time"]),
+                "end_time": str(slots["end_time"]),
+                "booking_mode": slots.get("booking_mode"),
+                "pricing_mode": slots.get("pricing_mode"),
+                "idempotency_key": key,
+                "context_token": token,
+                "trace_id": trace_id,
+            }
+            if remark is not None:
+                create_kwargs["remark"] = remark
+            result = await self._booking_tool.create_pending(**create_kwargs)
         except ToolError as exc:
             return {
                 "phase": "cancelled",
+                "last_action_id": action_id,
                 "response": f"创建预约失败：{exc}",
                 "requires_action": False,
                 "tool_calls": ["quote", "create_pending"],
@@ -586,6 +679,7 @@ class BookingAgent:
         created = result.model_dump(mode="json", by_alias=True)
         return {
             "phase": "created",
+            "last_action_id": action_id,
             "response": _created_prompt(created),
             "requires_action": False,
             "actions": [{"type": "booking_created", "booking": created}],
@@ -596,9 +690,11 @@ class BookingAgent:
 
 def _new_idempotency_key() -> str:
     # 每个预约一个稳定幂等键（存入会话状态）：重复确认由 Java 侧回放首次结果，只创建一个预约。
-    from uuid import uuid4
-
     return f"booking-{uuid4().hex}"
+
+
+def _new_action_id() -> str:
+    return f"act_{uuid4().hex[:16]}"
 
 
 def _extract_user_prompt(message: str, prior: dict[str, Any]) -> str:

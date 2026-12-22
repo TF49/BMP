@@ -12,6 +12,7 @@ from app.agents.booking_agent import BookingAgent, BookingSlots
 from app.llm.schemas import ChatMessage
 from app.memory.session import Session
 from app.tools.booking import BookingCreateResult, BookingQuote
+from app.tools.court import CourtAvailability
 
 _COMPLETE = BookingSlots(
     venue_id=1,
@@ -83,9 +84,6 @@ def _session(cid: str = "conv-b", uid: str = "user-a") -> Session:
         created_at=now,
         expires_at=now + timedelta(hours=1),
     )
-
-
-from app.tools.court import CourtAvailability
 
 
 class FakeCourtTool:
@@ -213,4 +211,82 @@ async def test_suggests_adjacent_alternatives_when_full() -> None:
     result = await agent.process(_session(), "订1号场馆 2025-01-20 17:00-19:00", context_token="ctx")
     assert result.requires_action is False
     assert "替代方案" in result.response or "暂无可用场地" in result.response
+
+
+async def test_structured_action_confirm_validates_action_id_and_is_idempotent() -> None:
+    import pytest
+
+    from app.core.exceptions import AgentException
+
+    tool = FakeBookingTool()
+    agent = BookingAgent(model=FakeModel(_COMPLETE), booking_tool=tool)  # type: ignore[arg-type]
+    session = _session("conv-structured-confirm")
+
+    first = await agent.process(
+        session, "订1号场馆 2025-01-20 19:00-21:00 场地10", context_token="ctx"
+    )
+    assert first.requires_action is True
+    action_id = first.actions[0]["action_id"]
+    assert isinstance(action_id, str) and action_id.startswith("act_")
+    assert first.actions[0]["title"]
+    assert first.actions[0]["description"]
+
+    # 错误的 action_id 必须拒绝（409），且绝不创建订单
+    with pytest.raises(AgentException) as wrong_err:
+        await agent.process_action(
+            session,
+            {"action_id": "act_wrong_id", "decision": "confirm"},
+            context_token="ctx",
+        )
+    assert wrong_err.value.status_code == 409
+    assert tool.create_keys == []
+
+    # 正确的 action_id 确认创建订单
+    confirmed = await agent.process_action(
+        session,
+        {"action_id": action_id, "decision": "confirm", "remark": "靠窗"},
+        context_token="ctx",
+    )
+    assert confirmed.requires_action is False
+    assert "BK20250120001" in confirmed.response
+    assert len(tool.create_keys) == 1
+
+    # 同一 action_id 重复确认：幂等回放首次结果，不再创建第二单
+    replayed = await agent.process_action(
+        session,
+        {"action_id": action_id, "decision": "confirm"},
+        context_token="ctx",
+    )
+    assert "BK20250120001" in replayed.response
+    assert len(tool.create_keys) == 1
+
+    # 已确认后再拒绝同一 action_id：409 冲突
+    with pytest.raises(AgentException) as conflict_err:
+        await agent.process_action(
+            session,
+            {"action_id": action_id, "decision": "reject"},
+            context_token="ctx",
+        )
+    assert conflict_err.value.status_code == 409
+
+
+async def test_structured_action_reject_does_not_create() -> None:
+    tool = FakeBookingTool()
+    agent = BookingAgent(model=FakeModel(_COMPLETE), booking_tool=tool)  # type: ignore[arg-type]
+    session = _session("conv-structured-reject")
+
+    first = await agent.process(
+        session, "订1号场馆 2025-01-20 19:00-21:00 场地10", context_token="ctx"
+    )
+    action_id = first.actions[0]["action_id"]
+
+    rejected = await agent.process_action(
+        session,
+        {"action_id": action_id, "decision": "reject"},
+        context_token="ctx",
+    )
+    assert rejected.requires_action is False
+    assert "取消" in rejected.response
+    assert tool.create_keys == []
+
 

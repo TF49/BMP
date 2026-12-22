@@ -10,12 +10,18 @@ import com.badminton.bmp.modules.agent.enums.AgentType;
 import com.badminton.bmp.modules.agent.security.AgentContext;
 import com.badminton.bmp.modules.agent.security.AgentContextSigner;
 import com.badminton.bmp.modules.agent.service.AgentGatewayService;
+import com.badminton.bmp.modules.agent.support.AgentActionIdempotencyService;
+import com.badminton.bmp.modules.agent.support.AgentActionStatus;
 import com.badminton.bmp.modules.agent.support.AgentConversationRateLimiter;
 import com.badminton.bmp.modules.agent.vo.AgentConversationVO;
 import com.badminton.bmp.modules.agent.vo.AgentResponseVO;
 import com.badminton.bmp.modules.system.entity.User;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -36,13 +42,24 @@ public class AgentGatewayServiceImpl implements AgentGatewayService {
     private final AgentServiceClient agentServiceClient;
     private final AgentContextSigner contextSigner;
     private final AgentConversationRateLimiter conversationRateLimiter;
+    private final AgentActionIdempotencyService actionIdempotencyService;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @Autowired
+    public AgentGatewayServiceImpl(AgentServiceClient agentServiceClient,
+                                   AgentContextSigner contextSigner,
+                                   AgentConversationRateLimiter conversationRateLimiter,
+                                   AgentActionIdempotencyService actionIdempotencyService) {
+        this.agentServiceClient = agentServiceClient;
+        this.contextSigner = contextSigner;
+        this.conversationRateLimiter = conversationRateLimiter;
+        this.actionIdempotencyService = actionIdempotencyService;
+    }
 
     public AgentGatewayServiceImpl(AgentServiceClient agentServiceClient,
                                    AgentContextSigner contextSigner,
                                    AgentConversationRateLimiter conversationRateLimiter) {
-        this.agentServiceClient = agentServiceClient;
-        this.contextSigner = contextSigner;
-        this.conversationRateLimiter = conversationRateLimiter;
+        this(agentServiceClient, contextSigner, conversationRateLimiter, new AgentActionIdempotencyService(null));
     }
 
     @Override
@@ -69,15 +86,82 @@ public class AgentGatewayServiceImpl implements AgentGatewayService {
 
     @Override
     public AgentResponseVO confirmAction(String conversationId, String actionId, AgentActionRequest request) {
-        requireCurrentUser();
-        // 写动作的中断/恢复（interrupt/resume）属于 P2 智能预订 Agent，P1 仅打通只读链路。
-        throw new BusinessException(501, "动作确认功能尚未开放");
+        return handleActionDecision(conversationId, actionId, request, AgentActionStatus.CONFIRMED);
     }
 
     @Override
     public AgentResponseVO rejectAction(String conversationId, String actionId, AgentActionRequest request) {
-        requireCurrentUser();
-        throw new BusinessException(501, "动作拒绝功能尚未开放");
+        return handleActionDecision(conversationId, actionId, request, AgentActionStatus.REJECTED);
+    }
+
+    private AgentResponseVO handleActionDecision(String conversationId, String actionId,
+                                                 AgentActionRequest request, AgentActionStatus targetStatus) {
+        User user = requireCurrentUser();
+        enforceRateLimit(user);
+        requireAllowed(conversationRateLimiter.tryAcquire(
+                "write", String.valueOf(user.getId()), WRITE_REQUESTS_PER_MINUTE, RATE_WINDOW_SECONDS));
+        AgentType agentType = resolveAgentType(conversationId);
+        String normalizedActionId = normalizeActionId(actionId);
+        String idemKey = "gateway-action:" + user.getId() + ":" + conversationId + ":" + normalizedActionId;
+
+        Optional<AgentActionIdempotencyService.Record> existing = actionIdempotencyService.begin(idemKey);
+        if (existing.isPresent()) {
+            return replayOrRejectAction(existing.get(), targetStatus);
+        }
+
+        AgentContext context = issueContext(user);
+        String remark = (request != null && request.getRemark() != null && !request.getRemark().isBlank())
+                ? request.getRemark().trim()
+                : null;
+        String messageId = UUID.randomUUID().toString().replace("-", "");
+        String decision = targetStatus == AgentActionStatus.CONFIRMED ? "confirm" : "reject";
+
+        try {
+            AgentResponseVO response = agentServiceClient.processAction(
+                    conversationId, agentType, normalizedActionId, decision, remark, messageId, context);
+            actionIdempotencyService.complete(idemKey, targetStatus, serializeResponse(response));
+            return response;
+        } catch (RuntimeException e) {
+            actionIdempotencyService.abort(idemKey);
+            throw e;
+        }
+    }
+
+    private AgentResponseVO replayOrRejectAction(AgentActionIdempotencyService.Record record,
+                                                 AgentActionStatus targetStatus) {
+        if (record.status() == targetStatus && record.resultJson() != null && !record.resultJson().isBlank()) {
+            return deserializeResponse(record.resultJson());
+        }
+        if (record.status() == AgentActionStatus.PENDING) {
+            throw new BusinessException(409, "该操作正在处理中，请勿重复提交");
+        }
+        if (targetStatus == AgentActionStatus.CONFIRMED) {
+            throw new BusinessException(409, "该操作已被取消，无法再次确认");
+        }
+        throw new BusinessException(409, "该操作已被确认，无法再次取消");
+    }
+
+    private String normalizeActionId(String actionId) {
+        if (actionId == null || actionId.isBlank() || actionId.trim().length() > 64) {
+            throw new BusinessException(400, "待确认动作标识不合法");
+        }
+        return actionId.trim();
+    }
+
+    private String serializeResponse(AgentResponseVO response) {
+        try {
+            return objectMapper.writeValueAsString(response);
+        } catch (JsonProcessingException e) {
+            throw new BusinessException(500, "动作响应序列化失败");
+        }
+    }
+
+    private AgentResponseVO deserializeResponse(String json) {
+        try {
+            return objectMapper.readValue(json, AgentResponseVO.class);
+        } catch (JsonProcessingException e) {
+            throw new BusinessException(500, "动作响应解析失败");
+        }
     }
 
     @Override
@@ -157,11 +241,6 @@ public class AgentGatewayServiceImpl implements AgentGatewayService {
         String endpoint = request.getMethod() + ':' + request.getRequestURI();
         requireAllowed(conversationRateLimiter.tryAcquire(
                 "endpoint", endpoint, ENDPOINT_REQUESTS_PER_MINUTE, RATE_WINDOW_SECONDS));
-        if (request.getRequestURI() != null && request.getRequestURI().contains("/actions/")) {
-            requireAllowed(conversationRateLimiter.tryAcquire(
-                    "write", String.valueOf(user.getId()),
-                    WRITE_REQUESTS_PER_MINUTE, RATE_WINDOW_SECONDS));
-        }
     }
 
     private void requireAllowed(AgentConversationRateLimiter.Decision decision) {

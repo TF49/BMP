@@ -23,6 +23,26 @@ public interface AgentServiceClient {
                             String messageId, AgentContext context);
 
     /**
+     * 向 FastAPI 提交结构化的待确认动作决策（confirm / reject）。
+     *
+     * @param conversationId 会话 ID
+     * @param agentType      Agent 类型
+     * @param actionId       待确认动作唯一标识
+     * @param decision       动作决策（{@code confirm} 或 {@code reject}）
+     * @param remark         可选备注
+     * @param messageId      消息 ID
+     * @param context        短期签名上下文
+     * @return Agent 处理结果视图
+     */
+    default AgentResponseVO processAction(String conversationId, AgentType agentType,
+                                          String actionId, String decision, String remark,
+                                          String messageId, AgentContext context) {
+        String content = ("confirm".equalsIgnoreCase(decision) ? "确认" : "取消")
+                + (remark != null && !remark.isBlank() ? " " + remark.trim() : "");
+        return process(conversationId, agentType, content, messageId, context);
+    }
+
+    /**
      * 删除指定会话及关联的 Checkpoint 和消息历史。
      *
      * @param conversationId 会话 ID

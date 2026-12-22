@@ -2,7 +2,8 @@
 
 import re
 from typing import Any
-from pydantic import BaseModel, ConfigDict, Field
+
+from pydantic import BaseModel, ConfigDict
 
 from app.knowledge.default_docs import DEFAULT_KNOWLEDGE_DOCS
 
@@ -69,7 +70,7 @@ class KnowledgeStore:
     def _reindex_document_chunks(self, doc: DocumentItem) -> None:
         # 先清除旧 chunk
         self._chunks = [c for c in self._chunks if c.doc_id != doc.doc_id]
-        
+
         # 简单清洗与分段切片
         paragraphs = [p.strip() for p in doc.content.split("\n") if p.strip()]
         chunk_idx = 1
@@ -93,7 +94,7 @@ class KnowledgeStore:
     def _split_paragraph(self, text: str, max_length: int = 250) -> list[str]:
         if len(text) <= max_length:
             return [text]
-        
+
         sentences = re.split(r"([。；！？\n])", text)
         result: list[str] = []
         current = ""

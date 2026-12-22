@@ -27,8 +27,6 @@ from app.tools.booking import (
 from app.tools.circuit_breaker import CircuitBreaker, CircuitState
 from app.tools.client import JavaToolClient
 from app.tools.court import CourtAvailability, CourtTool
-from app.tools.venue import VenueSummary, VenueTool
-
 from app.tools.support import (
     SupportHandoffResult,
     SupportPriceItem,
@@ -36,6 +34,7 @@ from app.tools.support import (
     SupportTool,
     SupportVenueStatus,
 )
+from app.tools.venue import VenueSummary, VenueTool
 
 __all__ = [
     "AnalyticsChart",

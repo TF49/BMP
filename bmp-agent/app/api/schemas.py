@@ -29,7 +29,14 @@ class MessageInput(StrictModel):
     message_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
+class ActionDecisionInput(StrictModel):
+    action_id: str = Field(min_length=1, max_length=64)
+    decision: Literal["confirm", "reject"]
+    remark: str | None = Field(default=None, max_length=500)
+
+
 class ProcessRequest(StrictModel):
     conversation_id: str = Field(min_length=1, max_length=64)
     agent_type: AgentType
     message: MessageInput
+    action: ActionDecisionInput | None = None
