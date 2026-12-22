@@ -1,0 +1,67 @@
+name: bmp-agent-stack
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: bmp-agent-postgres
+    environment:
+      POSTGRES_DB: ${BMP_AGENT_PG_DB:-bmp_agent}
+      POSTGRES_USER: ${BMP_AGENT_PG_USER:-bmp_agent}
+      POSTGRES_PASSWORD: ${BMP_AGENT_PG_PASSWORD:-bmp_agent_dev_password}
+    ports:
+      - "${BMP_AGENT_PG_PORT:-5432}:5432"
+    volumes:
+      - bmp_agent_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BMP_AGENT_PG_USER:-bmp_agent} -d ${BMP_AGENT_PG_DB:-bmp_agent}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: bmp-agent-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${BMP_AGENT_REDIS_PORT:-6379}:6379"
+    volumes:
+      - bmp_agent_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  bmp-agent:
+    build:
+      context: ./bmp-agent
+      dockerfile: Dockerfile
+    container_name: bmp-agent-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_PORT: 8000
+      AGENT_STORAGE_BACKEND: postgres
+      DATABASE_URL: postgresql+asyncpg://${BMP_AGENT_PG_USER:-bmp_agent}:${BMP_AGENT_PG_PASSWORD:-bmp_agent_dev_password}@postgres:5432/${BMP_AGENT_PG_DB:-bmp_agent}
+      REDIS_URL: redis://redis:6379/0
+      JAVA_TOOL_BASE_URL: ${JAVA_TOOL_BASE_URL:-http://host.docker.internal:9090}
+      JAVA_SERVICE_TOKEN: ${BMP_AGENT_SERVICE_TOKEN:-dev-service-token-change-me}
+      AGENT_CONTEXT_SECRET: ${BMP_AGENT_CONTEXT_SECRET:-dev-context-secret-change-me-32bytes}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${BMP_AGENT_PORT:-8000}:8000"
+    restart: unless-stopped
+
+volumes:
+  bmp_agent_pgdata:
+  bmp_agent_redisdata:
