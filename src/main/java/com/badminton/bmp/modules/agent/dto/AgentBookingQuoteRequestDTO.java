@@ -44,6 +44,11 @@ public class AgentBookingQuoteRequestDTO {
     /** 目标会员 ID：仅会长/场馆管理员代预约时使用，普通会员留空即为自己。 */
     private Long memberId;
 
+    /** 本单人数。拼场计入容量，不传时按 1 人。 */
+    @jakarta.validation.constraints.Min(value = 1, message = "预约人数至少为 1")
+    @jakarta.validation.constraints.Max(value = 20, message = "预约人数不能超过 20")
+    private Integer playerCount;
+
     public Long getVenueId() {
         return venueId;
     }
@@ -106,5 +111,13 @@ public class AgentBookingQuoteRequestDTO {
 
     public void setMemberId(Long memberId) {
         this.memberId = memberId;
+    }
+
+    public Integer getPlayerCount() {
+        return playerCount;
+    }
+
+    public void setPlayerCount(Integer playerCount) {
+        this.playerCount = playerCount;
     }
 }

@@ -44,6 +44,10 @@ public class Court {
 
     private Boolean enableSharedTime;
 
+    @Min(value = 1, message = "拼场容量至少为1人")
+    @Max(value = 20, message = "拼场容量不能超过20人")
+    private Integer capacity;
+
     @Min(0) @Max(3)
     private Integer status;
 

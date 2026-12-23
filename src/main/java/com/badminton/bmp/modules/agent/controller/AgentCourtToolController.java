@@ -3,6 +3,7 @@ package com.badminton.bmp.modules.agent.controller;
 import com.badminton.bmp.common.Result;
 import com.badminton.bmp.framework.web.BaseController;
 import com.badminton.bmp.modules.agent.dto.AgentCourtAvailabilityDTO;
+import com.badminton.bmp.modules.agent.dto.AgentFreeWindowDTO;
 import com.badminton.bmp.modules.agent.service.AgentCourtToolService;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.validation.annotation.Validated;
@@ -45,5 +46,16 @@ public class AgentCourtToolController extends BaseController {
             @RequestParam("endTime") @NotNull(message = "结束时间不能为空") @DateTimeFormat(pattern = "HH:mm") LocalTime endTime,
             @RequestParam(value = "limit", required = false, defaultValue = "20") @Min(value = 1, message = "limit 必须大于等于 1") @Max(value = 50, message = "limit 不能超过 50") int limit) {
         return success(agentCourtToolService.queryAvailability(venueId, date, startTime, endTime, limit));
+    }
+
+    /** 按营业时间扫描可订窗口。durationHours 为连续小时数，period 可传 MORNING/AFTERNOON/EVENING/NIGHT。 */
+    @GetMapping("/courts/free-windows")
+    public Result<List<AgentFreeWindowDTO>> queryFreeWindows(
+            @RequestParam("venueId") @NotNull(message = "场馆 ID 不能为空") @Positive(message = "场馆 ID 必须大于 0") Long venueId,
+            @RequestParam("date") @NotNull(message = "预约日期不能为空") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
+            @RequestParam(value = "durationHours", required = false, defaultValue = "1") @Min(1) @Max(6) int durationHours,
+            @RequestParam(value = "period", required = false) String period,
+            @RequestParam(value = "limit", required = false, defaultValue = "8") @Min(1) @Max(12) int limit) {
+        return success(agentCourtToolService.queryFreeWindows(venueId, date, durationHours, period, limit));
     }
 }

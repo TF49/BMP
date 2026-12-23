@@ -99,10 +99,10 @@ public interface BookingMapper {
     /**
      * 插入预约记录
      */
-    @Insert("INSERT INTO biz_booking (booking_no, member_id, court_id, booking_mode, booking_date, start_time, end_time, " +
+    @Insert("INSERT INTO biz_booking (booking_no, member_id, court_id, booking_mode, player_count, booking_date, start_time, end_time, " +
             "actual_start_time, actual_end_time, duration, order_amount, payment_method, payment_status, " +
             "status, remark, create_time, update_time, del_flag) " +
-            "VALUES (#{bookingNo}, #{memberId}, #{courtId}, #{bookingMode}, #{bookingDate}, #{startTime}, #{endTime}, " +
+            "VALUES (#{bookingNo}, #{memberId}, #{courtId}, #{bookingMode}, #{playerCount}, #{bookingDate}, #{startTime}, #{endTime}, " +
             "#{actualStartTime}, #{actualEndTime}, #{duration}, #{orderAmount}, #{paymentMethod}, " +
             "#{paymentStatus}, #{status}, #{remark}, #{createTime}, #{updateTime}, 0)")
     @Options(useGeneratedKeys = true, keyProperty = "id")
@@ -111,7 +111,7 @@ public interface BookingMapper {
     /**
      * 更新预约记录
      */
-    @Update("UPDATE biz_booking SET member_id = #{memberId}, court_id = #{courtId}, booking_mode = #{bookingMode}, booking_date = #{bookingDate}, " +
+    @Update("UPDATE biz_booking SET member_id = #{memberId}, court_id = #{courtId}, booking_mode = #{bookingMode}, player_count = #{playerCount}, booking_date = #{bookingDate}, " +
             "start_time = #{startTime}, end_time = #{endTime}, actual_start_time = #{actualStartTime}, " +
             "actual_end_time = #{actualEndTime}, duration = #{duration}, order_amount = #{orderAmount}, " +
             "payment_method = #{paymentMethod}, payment_status = #{paymentStatus}, status = #{status}, " +

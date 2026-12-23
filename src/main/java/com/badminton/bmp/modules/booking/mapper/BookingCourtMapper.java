@@ -244,4 +244,20 @@ public interface BookingCourtMapper {
     List<Map<String, Object>> countDistinctBookingsByHourAndDate(@Param("venueId") Long venueId,
                                                                  @Param("startDate") LocalDate startDate,
                                                                  @Param("endDate") LocalDate endDate);
+
+    @Select("<script>" +
+            "SELECT COALESCE(SUM(CASE WHEN b.player_count IS NULL OR b.player_count &lt; 1 THEN 1 ELSE b.player_count END), 0) " +
+            "FROM biz_booking_court bc " +
+            "JOIN biz_booking b ON bc.booking_id = b.id " +
+            "WHERE bc.court_id = #{courtId} " +
+            "AND bc.booking_date = #{bookingDate} " +
+            "AND bc.start_time &lt; #{endTime} AND bc.end_time &gt; #{startTime} " +
+            "AND b.del_flag = 0 AND b.status IN (1, 2, 3) AND b.booking_mode = 'SHARED' " +
+            "<if test='excludeBookingId != null'> AND bc.booking_id != #{excludeBookingId} </if>" +
+            "</script>")
+    int sumSharedPlayers(@Param("courtId") Long courtId,
+                         @Param("bookingDate") LocalDate bookingDate,
+                         @Param("startTime") LocalTime startTime,
+                         @Param("endTime") LocalTime endTime,
+                         @Param("excludeBookingId") Long excludeBookingId);
 }

@@ -55,6 +55,7 @@ class FakeBookingTool:
             total_amount=Decimal("120.00"),
             line_items=[],
             available=True,
+            lockToken="lock-1",
         )
 
     async def create_pending(self, **kwargs: Any) -> BookingCreateResult:
@@ -168,6 +169,159 @@ async def test_decline_does_not_create() -> None:
     assert result.requires_action is False
     assert tool.create_keys == []
     assert "取消" in result.response
+
+
+async def test_requotes_when_confirmation_card_has_no_lock_token() -> None:
+    from app.tools.booking import BookingQuote as _Quote
+
+    class LockingBookingTool(FakeBookingTool):
+        def __init__(self) -> None:
+            super().__init__()
+            self.quote_kwargs: list[dict[str, Any]] = []
+            self.create_kwargs: list[dict[str, Any]] = []
+
+        async def quote(self, **kwargs: Any) -> _Quote:
+            self.quote_kwargs.append(kwargs)
+            self.quote_calls += 1
+            return _Quote(
+                venue_id=1,
+                court_ids=[10],
+                date="2025-01-20",
+                start_time="19:00",
+                end_time="21:00",
+                booking_mode="WHOLE",
+                pricing_mode="STANDARD",
+                player_count=3,
+                total_amount=Decimal("120.00"),
+                line_items=[],
+                available=True,
+                lockToken="lock-2",
+            )
+
+        async def create_pending(self, **kwargs: Any) -> BookingCreateResult:
+            self.create_kwargs.append(kwargs)
+            return await super().create_pending(**kwargs)
+
+    slots = BookingSlots(
+        venue_id=1,
+        court_ids=[10],
+        date="2025-01-20",
+        start_time="19:00",
+        end_time="21:00",
+        player_count=3,
+    )
+    tool = LockingBookingTool()
+    agent = BookingAgent(model=FakeModel(slots), booking_tool=tool)  # type: ignore[arg-type]
+    session = _session("conv-lock-token")
+
+    first = await agent.process(
+        session, "2025-01-20 19:00-21:00 场地10", context_token="ctx"
+    )
+    assert first.requires_action is True
+    assert first.actions[0]["quote"]["lockToken"] == "lock-2"
+
+    second = await agent.process(session, "确认", context_token="ctx")
+    assert second.requires_action is False
+    assert tool.quote_calls == 2  # 卡片没有 lockToken 时，确认前会重新报价换取新锁
+    assert tool.create_kwargs[0]["lock_token"] == "lock-2"
+
+
+async def test_requotes_when_prequoted_lock_is_missing_or_expired() -> None:
+    from datetime import datetime, timedelta
+
+    from app.agents.booking_agent import _needs_lock_refresh
+    from app.tools.booking import BookingQuote as _Quote
+
+    expired = (datetime.now() - timedelta(minutes=1)).isoformat()
+    soon = (datetime.now() + timedelta(seconds=5)).isoformat()
+    fresh = (datetime.now() + timedelta(minutes=5)).isoformat()
+
+    assert _needs_lock_refresh({"totalAmount": "120.00"}) is True
+    assert _needs_lock_refresh({"lockToken": "t1", "lockExpiresAt": expired}) is True
+    assert _needs_lock_refresh({"lockToken": "t1", "lockExpiresAt": soon}) is True
+    assert _needs_lock_refresh({"lockToken": "t1", "lockExpiresAt": "bad-ts"}) is True
+    assert _needs_lock_refresh({"lockToken": "t1", "lockExpiresAt": fresh}) is False
+
+    class ExpiredLockTool(FakeBookingTool):
+        def __init__(self) -> None:
+            super().__init__()
+            self.create_kwargs: list[dict[str, Any]] = []
+
+        async def quote(self, **kwargs: Any) -> _Quote:
+            self.quote_calls += 1
+            return _Quote(
+                venue_id=1,
+                court_ids=[10],
+                date="2025-01-20",
+                start_time="19:00",
+                end_time="21:00",
+                booking_mode="PACKAGE",
+                pricing_mode="PACKAGE_HOUR",
+                player_count=2,
+                total_amount=Decimal("120.00"),
+                line_items=[],
+                available=True,
+                lockToken="lock-refreshed",
+                lockExpiresAt=fresh,
+            )
+
+        async def create_pending(self, **kwargs: Any) -> BookingCreateResult:
+            self.create_kwargs.append(kwargs)
+            return await super().create_pending(**kwargs)
+
+    # 通过原生工具调用预报价路径注入一份已过期的 lockExpiresAt，验证确认时自动重报价。
+    slots = BookingSlots(
+        venue_id=1,
+        court_ids=[10],
+        date="2025-01-20",
+        start_time="19:00",
+        end_time="21:00",
+        player_count=2,
+    )
+    tool = ExpiredLockTool()
+    agent = BookingAgent(model=FakeModel(slots), booking_tool=tool)  # type: ignore[arg-type]
+    session = _session("conv-expired-lock")
+    # 注入一份带过期 lockExpiresAt 的预报价状态并先推进到 interrupt 确认卡片。
+    from langchain_core.runnables import RunnableConfig
+
+    config = RunnableConfig(configurable={"thread_id": session.thread_id})
+    await agent._graph.aupdate_state(
+        config,
+        {
+            "slots": {
+                "venue_id": 1,
+                "court_ids": [10],
+                "date": "2025-01-20",
+                "start_time": "19:00",
+                "end_time": "21:00",
+                "player_count": 2,
+            },
+            "quoted_result": {
+                "venueId": 1,
+                "courtIds": [10],
+                "date": "2025-01-20",
+                "startTime": "19:00",
+                "endTime": "21:00",
+                "totalAmount": "120.00",
+                "lockToken": "lock-stale",
+                "lockExpiresAt": expired,
+            },
+            "phase": "ready",
+            "idempotency_key": "idem-expired-1",
+            "pending_action_id": "act-expired-1",
+        },
+        as_node="extract",
+    )
+    interrupted_state = await agent._graph.ainvoke(None, config=config)
+    first = await agent._build_result(config, interrupted_state)
+    assert first.requires_action is True
+    assert first.actions[0]["quote"]["lockToken"] == "lock-stale"
+
+    second = await agent.process(session, "确认", context_token="ctx")
+    assert second.requires_action is False
+    assert tool.quote_calls == 1
+    assert tool.create_kwargs[0]["lock_token"] == "lock-refreshed"
+    assert tool.create_kwargs[0]["player_count"] == 2
 
 
 async def test_auto_selects_court_when_court_ids_missing() -> None:

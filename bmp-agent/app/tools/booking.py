@@ -36,10 +36,13 @@ class BookingQuote(BaseModel):
     end_time: str = Field(alias="endTime")
     booking_mode: str | None = Field(default=None, alias="bookingMode")
     pricing_mode: str | None = Field(default=None, alias="pricingMode")
+    player_count: int | None = Field(default=None, alias="playerCount")
     duration: int | None = None
     total_amount: Decimal = Field(alias="totalAmount")
     line_items: list[BookingLineItem] = Field(default_factory=list, alias="lineItems")
     available: bool = True
+    lock_token: str | None = Field(default=None, alias="lockToken")
+    lock_expires_at: str | None = Field(default=None, alias="lockExpiresAt")
 
 
 class BookingCreateResult(BaseModel):
@@ -59,6 +62,7 @@ class BookingCreateResult(BaseModel):
     end_time: str = Field(alias="endTime")
     booking_mode: str | None = Field(default=None, alias="bookingMode")
     pricing_mode: str | None = Field(default=None, alias="pricingMode")
+    player_count: int | None = Field(default=None, alias="playerCount")
     duration: int | None = None
     total_amount: Decimal = Field(alias="totalAmount")
 
@@ -82,6 +86,7 @@ class BookingTool:
         booking_mode: str | None = None,
         pricing_mode: str | None = None,
         member_id: int | None = None,
+        player_count: int | None = None,
     ) -> BookingQuote:
         payload = _build_payload(
             venue_id=venue_id,
@@ -92,6 +97,7 @@ class BookingTool:
             booking_mode=booking_mode,
             pricing_mode=pricing_mode,
             member_id=member_id,
+            player_count=player_count,
         )
         data = await self._client.post(
             _QUOTE_PATH,
@@ -115,6 +121,8 @@ class BookingTool:
         booking_mode: str | None = None,
         pricing_mode: str | None = None,
         member_id: int | None = None,
+        player_count: int | None = None,
+        lock_token: str | None = None,
         remark: str | None = None,
     ) -> BookingCreateResult:
         payload = _build_payload(
@@ -126,9 +134,12 @@ class BookingTool:
             booking_mode=booking_mode,
             pricing_mode=pricing_mode,
             member_id=member_id,
+            player_count=player_count,
         )
         if remark is not None:
             payload["remark"] = remark
+        if lock_token:
+            payload["lockToken"] = lock_token
         data = await self._client.post(
             _CREATE_PATH,
             json=payload,
@@ -149,6 +160,7 @@ def _build_payload(
     booking_mode: str | None,
     pricing_mode: str | None,
     member_id: int | None,
+    player_count: int | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "venueId": venue_id,
@@ -163,4 +175,6 @@ def _build_payload(
         payload["pricingMode"] = pricing_mode
     if member_id is not None:
         payload["memberId"] = member_id
+    if player_count is not None:
+        payload["playerCount"] = player_count
     return payload

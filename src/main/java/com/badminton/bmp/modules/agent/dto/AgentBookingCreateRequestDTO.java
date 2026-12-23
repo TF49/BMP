@@ -13,11 +13,22 @@ public class AgentBookingCreateRequestDTO extends AgentBookingQuoteRequestDTO {
     @Size(max = 500, message = "备注长度不能超过 500 个字符")
     private String remark;
 
+    /** 报价接口返回的短锁令牌。 */
+    private String lockToken;
+
     public String getRemark() {
         return remark;
     }
 
     public void setRemark(String remark) {
         this.remark = remark;
+    }
+
+    public String getLockToken() {
+        return lockToken;
+    }
+
+    public void setLockToken(String lockToken) {
+        this.lockToken = lockToken;
     }
 }

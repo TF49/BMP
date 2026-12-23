@@ -15,6 +15,7 @@ import com.badminton.bmp.modules.booking.entity.Booking;
 import com.badminton.bmp.modules.booking.entity.BookingCourt;
 import com.badminton.bmp.modules.booking.service.BookingService;
 import com.badminton.bmp.modules.booking.service.BookingService.BookingQuotation;
+import com.badminton.bmp.modules.booking.service.BookingSlotLockService;
 import com.badminton.bmp.modules.venue.entity.Venue;
 import com.badminton.bmp.modules.venue.service.VenueService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -51,21 +52,52 @@ public class AgentBookingToolServiceImpl implements AgentBookingToolService {
     private final BookingService bookingService;
     private final VenueService venueService;
     private final AgentActionIdempotencyService idempotencyService;
+    private final BookingSlotLockService bookingSlotLockService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public AgentBookingToolServiceImpl(BookingService bookingService, VenueService venueService,
-                                       AgentActionIdempotencyService idempotencyService) {
+                                       AgentActionIdempotencyService idempotencyService,
+                                       BookingSlotLockService bookingSlotLockService) {
         this.bookingService = bookingService;
         this.venueService = venueService;
         this.idempotencyService = idempotencyService;
+        this.bookingSlotLockService = bookingSlotLockService;
     }
 
     @Override
     public AgentBookingQuoteResultDTO quote(AgentBookingQuoteRequestDTO request) {
         Long loginUserId = currentLoginUserId();
-        Booking booking = validateAndBuildBooking(request, null);
-        BookingQuotation quotation = bookingService.quoteForAgent(loginUserId, booking);
-        return toQuoteResult(quotation, request.getVenueId());
+        Booking booking;
+        BookingQuotation quotation;
+        try {
+            booking = validateAndBuildBooking(request, null);
+            quotation = bookingService.quoteForAgent(loginUserId, booking);
+        } catch (RuntimeException e) {
+            // 报价失败时把可解析出的时段上本人的旧锁释放掉，不占用库存等待。
+            LocalDate date = parseDateQuietly(request.getDate());
+            LocalTime start = parseTimeQuietly(request.getStartTime());
+            LocalTime end = parseTimeQuietly(request.getEndTime());
+            if (date != null && start != null && end != null) {
+                bookingSlotLockService.releaseAllByUser(loginUserId, request.getCourtIds(), date, start, end);
+            }
+            throw e;
+        }
+        Booking quoted = quotation.booking();
+        AgentBookingQuoteResultDTO result = toQuoteResult(quotation, request.getVenueId());
+        if (!result.isAvailable()) {
+            // 不可预约的报价不占用库存锁。
+            return result;
+        }
+        try {
+            BookingSlotLockService.Grant grant = bookingSlotLockService.acquire(
+                    loginUserId, quoted.getCourtIds(), quoted.getBookingDate(), quoted.getStartTime(), quoted.getEndTime());
+            result.setLockToken(grant.token());
+            result.setLockExpiresAt(grant.expiresAt().toString());
+        } catch (BusinessException e) {
+            // 时段正被其他用户确认中：明确告知不可下单，但保留本轮报价金额（金额仍然权威、当时确实可约）。
+            result.setAvailable(false);
+        }
+        return result;
     }
 
     @Override
@@ -74,6 +106,9 @@ public class AgentBookingToolServiceImpl implements AgentBookingToolService {
             throw new BusinessException(400, "缺少幂等键");
         }
         Long loginUserId = currentLoginUserId();
+        LocalDate lockDate = parseDateQuietly(request.getDate());
+        LocalTime lockStart = parseTimeQuietly(request.getStartTime());
+        LocalTime lockEnd = parseTimeQuietly(request.getEndTime());
 
         Optional<AgentActionIdempotencyService.Record> existing = idempotencyService.begin(idempotencyKey);
         if (existing.isPresent()) {
@@ -82,16 +117,62 @@ public class AgentBookingToolServiceImpl implements AgentBookingToolService {
 
         try {
             Booking booking = validateAndBuildBooking(request, request.getRemark());
+            // 先只校验令牌且不消费；等订单真正创建成功后再消费，避免校验失败或建单失败白白消费锁。
+            bookingSlotLockService.assertHeld(
+                    loginUserId, request.getLockToken(), booking.getCourtIds(),
+                    booking.getBookingDate(), booking.getStartTime(), booking.getEndTime());
             BookingQuotation quotation = bookingService.createPendingForAgent(loginUserId, booking);
+            try {
+                bookingSlotLockService.assertHeldAndConsume(
+                        loginUserId, request.getLockToken(), booking.getCourtIds(),
+                        booking.getBookingDate(), booking.getStartTime(), booking.getEndTime());
+            } catch (RuntimeException consumeEx) {
+                // 订单已成功落库，绝不能再将幂等记录标记为 REJECTED 或向用户报错，避免重复建单。
+                auditLog.warn("action=create outcome=lock-consume-failed userId={} bookingId={} reason={}",
+                        loginUserId, quotation.booking().getId(), consumeEx.getMessage());
+                bookingSlotLockService.release(request.getLockToken(), booking.getCourtIds(),
+                        booking.getBookingDate(), booking.getStartTime(), booking.getEndTime());
+            }
             AgentBookingResultDTO result = toCreateResult(quotation, request.getVenueId());
             idempotencyService.complete(idempotencyKey, AgentActionStatus.CONFIRMED, writeResult(result));
             auditLog.info("action=create outcome=success userId={} bookingId={} venueId={} amount={}",
                     loginUserId, result.getBookingId(), result.getVenueId(), result.getTotalAmount());
             return result;
         } catch (RuntimeException e) {
-            idempotencyService.complete(idempotencyKey, AgentActionStatus.REJECTED, null);
+            // 仅释放本轮请求传入的令牌，避免误杀同一用户在同时段持有的其他有效令牌。
+            bookingSlotLockService.release(request.getLockToken(), request.getCourtIds(), lockDate, lockStart, lockEnd);
+            if (isRetryableCreateFailure(e)) {
+                // 锁过期/时段临时冲突等未落库错误：释放 PENDING 占位，允许用户重报价后重试。
+                idempotencyService.abort(idempotencyKey);
+            } else {
+                idempotencyService.complete(idempotencyKey, AgentActionStatus.REJECTED, null);
+            }
             auditLog.warn("action=create outcome=rejected userId={} reason={}", loginUserId, e.getMessage());
             throw e;
+        }
+    }
+
+    private boolean isRetryableCreateFailure(RuntimeException e) {
+        if (!(e instanceof BusinessException be) || be.getMessage() == null) {
+            return false;
+        }
+        String msg = be.getMessage();
+        return msg.contains("报价已过期") || msg.contains("正在被其他用户确认");
+    }
+
+    private LocalDate parseDateQuietly(String value) {
+        try {
+            return value == null ? null : LocalDate.parse(value.trim());
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private LocalTime parseTimeQuietly(String value) {
+        try {
+            return value == null ? null : LocalTime.parse(value.trim(), TIME_FORMAT);
+        } catch (RuntimeException e) {
+            return null;
         }
     }
 
@@ -140,6 +221,7 @@ public class AgentBookingToolServiceImpl implements AgentBookingToolService {
         booking.setBookingMode(request.getBookingMode());
         booking.setPricingMode(request.getPricingMode());
         booking.setMemberId(request.getMemberId());
+        booking.setPlayerCount(request.getPlayerCount());
         booking.setRemark(remark);
         return booking;
     }
@@ -235,6 +317,7 @@ public class AgentBookingToolServiceImpl implements AgentBookingToolService {
         result.setEndTime(formatTime(booking.getEndTime()));
         result.setBookingMode(booking.getBookingMode());
         result.setPricingMode(booking.getPricingMode());
+        result.setPlayerCount(booking.getPlayerCount());
     }
 
     private List<AgentBookingLineItemDTO> toLineItems(List<BookingCourt> details) {

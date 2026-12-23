@@ -113,4 +113,9 @@ public interface CourtService {
      * @return 列表，每项含 courtId, courtName, timeSlots（{ status: free|busy, duration }）
      */
     List<Map<String, Object>> getTimelineToday(String date);
+
+    /**
+     * 只读经营建议。低利用率建议调价或改做拼场，高利用率提示供给偏紧，不写价格。
+     */
+    List<Map<String, Object>> getOperationSuggestions(String date);
 }

@@ -4,6 +4,8 @@ import com.badminton.bmp.common.Result;
 import com.badminton.bmp.framework.web.BaseController;
 import com.badminton.bmp.modules.court.dto.CourtBookingUserDTO;
 import com.badminton.bmp.modules.court.entity.Court;
+import com.badminton.bmp.modules.court.entity.CourtBlock;
+import com.badminton.bmp.modules.court.service.CourtBlockService;
 import com.badminton.bmp.modules.court.service.CourtService;
 import com.badminton.bmp.modules.venue.entity.Venue;
 import com.badminton.bmp.modules.venue.service.VenueService;
@@ -29,6 +31,9 @@ public class CourtController extends BaseController {
 
     @Autowired
     private CourtService courtService;
+
+    @Autowired
+    private CourtBlockService courtBlockService;
 
     @Autowired
     private VenueService venueService;
@@ -316,6 +321,74 @@ public class CourtController extends BaseController {
             return success(list);
         } catch (Exception e) {
             return error("获取今日场地时间轴时发生错误：" + e.getMessage());
+        }
+    }
+
+    @Operation(summary = "经营建议", description = "只读。低利用率或高利用率的文字建议，不修改价格")
+    @GetMapping("/operations/suggestions")
+    @PreAuthorize("hasAnyRole('PRESIDENT','VENUE_MANAGER')")
+    public Result<Object> getOperationSuggestions(@RequestParam(value = "date", required = false) String date) {
+        try {
+            return success(courtService.getOperationSuggestions(date));
+        } catch (Exception e) {
+            return error("获取经营建议时发生错误：" + e.getMessage());
+        }
+    }
+
+    @Operation(summary = "场地维护时段")
+    @GetMapping("/{id}/blocks")
+    @PreAuthorize("hasAnyRole('PRESIDENT','VENUE_MANAGER')")
+    public Result<Object> listCourtBlocks(@PathVariable("id") Long id,
+                                          @RequestParam(value = "from", required = false) String from,
+                                          @RequestParam(value = "to", required = false) String to) {
+        try {
+            return success(courtBlockService.list(id, parseIsoDate(from), parseIsoDate(to)));
+        } catch (com.badminton.bmp.common.exception.BusinessException | com.badminton.bmp.common.exception.ResourceNotFoundException e) {
+            return error(e.getMessage());
+        } catch (Exception e) {
+            return error("查询维护时段失败，请稍后重试");
+        }
+    }
+
+    @Operation(summary = "新增场地维护时段")
+    @PostMapping("/{id}/blocks")
+    @PreAuthorize("hasAnyRole('PRESIDENT','VENUE_MANAGER')")
+    public Result<Object> addCourtBlock(@PathVariable("id") Long id, @RequestBody CourtBlock block) {
+        try {
+            if (block == null) {
+                block = new CourtBlock();
+            }
+            block.setCourtId(id);
+            return success(courtBlockService.add(block));
+        } catch (com.badminton.bmp.common.exception.BusinessException | com.badminton.bmp.common.exception.ResourceNotFoundException e) {
+            return error(e.getMessage());
+        } catch (Exception e) {
+            return error("新增维护时段失败，请稍后重试");
+        }
+    }
+
+    @Operation(summary = "删除场地维护时段")
+    @DeleteMapping("/blocks/{blockId}")
+    @PreAuthorize("hasAnyRole('PRESIDENT','VENUE_MANAGER')")
+    public Result<Object> deleteCourtBlock(@PathVariable("blockId") Long blockId) {
+        try {
+            courtBlockService.delete(blockId);
+            return success(null);
+        } catch (com.badminton.bmp.common.exception.BusinessException | com.badminton.bmp.common.exception.ResourceNotFoundException e) {
+            return error(e.getMessage());
+        } catch (Exception e) {
+            return error("删除维护时段失败，请稍后重试");
+        }
+    }
+
+    private java.time.LocalDate parseIsoDate(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return java.time.LocalDate.parse(value.trim());
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new com.badminton.bmp.common.exception.BusinessException(400, "日期格式不正确，应为 yyyy-MM-dd");
         }
     }
 }

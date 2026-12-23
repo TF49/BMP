@@ -11,10 +11,12 @@ import com.badminton.bmp.modules.booking.mapper.BookingCourtMapper;
 import com.badminton.bmp.modules.booking.mapper.BookingMapper;
 import com.badminton.bmp.modules.course.mapper.CourseBookingMapper;
 import com.badminton.bmp.modules.booking.service.BookingService;
+import com.badminton.bmp.modules.booking.service.BookingSlotLockService;
 import com.badminton.bmp.modules.court.dto.CourtBookingUserDTO;
 import com.badminton.bmp.modules.court.entity.Court;
 import com.badminton.bmp.modules.court.mapper.CourtMapper;
 import com.badminton.bmp.modules.court.service.CourtService;
+import com.badminton.bmp.modules.court.service.CourtSlotAssessmentService;
 import com.badminton.bmp.modules.equipment.mapper.EquipmentRentalMapper;
 import com.badminton.bmp.modules.finance.entity.Finance;
 import com.badminton.bmp.modules.finance.service.FinanceAuditService;
@@ -64,6 +66,12 @@ public class BookingServiceImpl implements BookingService {
     private CourtMapper courtMapper;
     @Autowired
     private CourtService courtService;
+
+    @Autowired
+    private CourtSlotAssessmentService courtSlotAssessmentService;
+
+    @Autowired
+    private BookingSlotLockService bookingSlotLockService;
     @Autowired
     private MemberMapper memberMapper;
     @Autowired
@@ -181,6 +189,7 @@ public class BookingServiceImpl implements BookingService {
     private List<BookingCourt> prepareAndPrice(Booking booking, LocalDateTime now, boolean assignBookingNo) {
         booking.setBookingMode(normalizeBookingMode(booking.getBookingMode(), booking.getCourtIds(), booking.getCourtId()));
         booking.setPricingMode(normalizePricingMode(booking.getBookingMode(), booking.getPricingMode()));
+        booking.setPlayerCount(normalizePlayerCount(booking.getPlayerCount()));
         validateBookingTime(booking.getBookingDate(), booking.getStartTime(), booking.getEndTime());
 
         List<Long> selectedCourtIds = normalizeCourtIds(booking.getCourtIds(), booking.getCourtId(), booking.getBookingMode());
@@ -272,10 +281,13 @@ public class BookingServiceImpl implements BookingService {
             existing.setMemberId(booking.getMemberId());
         }
 
+        boolean playerCountChange = booking.getPlayerCount() != null
+                && normalizePlayerCount(booking.getPlayerCount()) != (existing.getPlayerCount() == null ? 1 : existing.getPlayerCount());
         boolean structuralChange = booking.getBookingDate() != null || booking.getStartTime() != null
                 || booking.getEndTime() != null || booking.getCourtId() != null
                 || (booking.getCourtIds() != null && !booking.getCourtIds().isEmpty())
-                || booking.getPricingMode() != null;
+                || booking.getPricingMode() != null
+                || playerCountChange;
 
         if (structuralChange) {
             if (existing.getStatus() == null || existing.getStatus() != 1) {
@@ -298,6 +310,9 @@ public class BookingServiceImpl implements BookingService {
             existing.setBookingDate(newDate);
             existing.setStartTime(newStart);
             existing.setEndTime(newEnd);
+            existing.setPlayerCount(booking.getPlayerCount() != null
+                    ? normalizePlayerCount(booking.getPlayerCount())
+                    : (existing.getPlayerCount() == null ? 1 : existing.getPlayerCount()));
             existing.setPricingMode(normalizePricingMode(existingMode, booking.getPricingMode() != null ? booking.getPricingMode() : existing.getPricingMode()));
             validatePackageScopeAndLeadTime(existing, courts);
             validateModeAndConflicts(existing, courts, existing.getId());
@@ -965,25 +980,46 @@ public class BookingServiceImpl implements BookingService {
     }
 
     private void validateModeAndConflicts(Booking booking, List<Court> courts, Long excludeBookingId) {
+        int playerCount = normalizePlayerCount(booking.getPlayerCount());
+        booking.setPlayerCount(playerCount);
+        List<Long> courtIds = courts.stream().map(Court::getId).collect(Collectors.toList());
         if (Booking.MODE_SHARED.equals(booking.getBookingMode())) {
             Court court = courts.get(0);
             ensurePricingModeEnabled(court, booking.getPricingMode());
-            List<BookingCourt> packageConflicts = bookingCourtMapper.findPackageConflicts(
-                    court.getId(), booking.getBookingDate(), booking.getStartTime(), booking.getEndTime(), excludeBookingId);
-            if (!packageConflicts.isEmpty()) {
-                throw new BusinessException("该场地在所选时间段已存在包场预约，无法拼场");
-            }
+            courtSlotAssessmentService.assertBookable(court, booking.getBookingDate(), booking.getStartTime(),
+                    booking.getEndTime(), Booking.MODE_SHARED, playerCount, excludeBookingId);
         } else if (Booking.MODE_PACKAGE.equals(booking.getBookingMode())) {
             for (Court court : courts) {
                 ensurePricingModeEnabled(court, Booking.PRICING_PACKAGE_HOUR);
-                List<BookingCourt> conflicts = bookingCourtMapper.findActiveConflicts(
-                        court.getId(), booking.getBookingDate(), booking.getStartTime(), booking.getEndTime(), excludeBookingId);
-                if (!conflicts.isEmpty()) {
-                    throw new BusinessException("场地[" + court.getCourtName() + "]在所选时间段已有预约，无法加入包场");
-                }
+                courtSlotAssessmentService.assertBookable(court, booking.getBookingDate(), booking.getStartTime(),
+                        booking.getEndTime(), Booking.MODE_PACKAGE, playerCount, excludeBookingId);
             }
         } else {
             throw new BusinessException("未知预约模式");
+        }
+        bookingSlotLockService.assertNotLockedByOthers(currentLoginUserId(), courtIds,
+                booking.getBookingDate(), booking.getStartTime(), booking.getEndTime());
+    }
+
+    private int normalizePlayerCount(Integer playerCount) {
+        int count = playerCount == null ? 1 : playerCount;
+        if (count < 1 || count > 20) {
+            throw new BusinessException("预约人数必须在1到20之间");
+        }
+        return count;
+    }
+
+    private Long currentLoginUserId() {
+        // Agent 工具上下文里的 principal 是数字串形式的用户 ID，不能依赖数据库查询（包场等非 Agent 路径则查 User）。
+        String principal = SecurityUtils.getCurrentUsername();
+        if (principal == null || principal.isBlank()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(principal.trim());
+        } catch (NumberFormatException e) {
+            com.badminton.bmp.modules.system.entity.User user = SecurityUtils.getCurrentUser();
+            return user != null ? user.getId() : null;
         }
     }
 
@@ -1000,6 +1036,7 @@ public class BookingServiceImpl implements BookingService {
     }
 
     private List<BookingCourt> buildDetailsForBooking(Booking booking, List<Court> courts, int duration, LocalDateTime now) {
+        int playerCount = normalizePlayerCount(booking.getPlayerCount());
         List<BookingCourt> details = new ArrayList<>();
         for (Court court : courts) {
             BookingCourt detail = new BookingCourt();
@@ -1011,7 +1048,7 @@ public class BookingServiceImpl implements BookingService {
             detail.setPricingMode(booking.getPricingMode());
             detail.setDuration(duration);
             detail.setUnitPrice(resolveUnitPrice(court, booking.getPricingMode()));
-            detail.setLineAmount(calculateLineAmount(detail.getUnitPrice(), booking.getPricingMode(), duration));
+            detail.setLineAmount(calculateLineAmount(detail.getUnitPrice(), booking.getPricingMode(), duration, playerCount));
             detail.setCreateTime(now);
             details.add(detail);
         }
@@ -1041,9 +1078,16 @@ public class BookingServiceImpl implements BookingService {
         return price;
     }
 
-    private BigDecimal calculateLineAmount(BigDecimal unitPrice, String pricingMode, int duration) {
+    /**
+     * 计算单块场地行金额：拼场按每人计费，包场按整场计费。
+     */
+    BigDecimal calculateLineAmount(BigDecimal unitPrice, String pricingMode, int duration, int playerCount) {
+        int effectivePlayers = Math.max(1, playerCount);
         if (Booking.PRICING_SHARED_TIME.equals(pricingMode)) {
-            return unitPrice;
+            return unitPrice.multiply(BigDecimal.valueOf(effectivePlayers));
+        }
+        if (Booking.PRICING_SHARED_HOUR.equals(pricingMode)) {
+            return unitPrice.multiply(BigDecimal.valueOf(duration)).multiply(BigDecimal.valueOf(effectivePlayers));
         }
         return unitPrice.multiply(BigDecimal.valueOf(duration));
     }

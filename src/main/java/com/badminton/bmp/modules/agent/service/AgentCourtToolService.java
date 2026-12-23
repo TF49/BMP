@@ -1,6 +1,7 @@
 package com.badminton.bmp.modules.agent.service;
 
 import com.badminton.bmp.modules.agent.dto.AgentCourtAvailabilityDTO;
+import com.badminton.bmp.modules.agent.dto.AgentFreeWindowDTO;
 
 import java.time.LocalDate;
 import java.time.LocalTime;
@@ -26,4 +27,9 @@ public interface AgentCourtToolService {
      */
     List<AgentCourtAvailabilityDTO> queryAvailability(Long venueId, LocalDate date,
                                                       LocalTime startTime, LocalTime endTime, int limit);
+
+    /**
+     * 在营业时间内按小时扫描可订窗口。period 可为空，或 MORNING/AFTERNOON/EVENING/NIGHT。
+     */
+    List<AgentFreeWindowDTO> queryFreeWindows(Long venueId, LocalDate date, int durationHours, String period, int limit);
 }

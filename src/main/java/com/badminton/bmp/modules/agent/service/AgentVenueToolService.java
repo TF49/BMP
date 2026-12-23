@@ -16,8 +16,9 @@ public interface AgentVenueToolService {
      * 列出当前签名上下文用户可访问的场馆。
      *
      * @param status 可选状态过滤（0-关闭，1-营业中，2-暂停）；为空表示不过滤
+     * @param keyword 场馆名称关键词，为空表示不过滤
      * @param limit  返回数量上限（1..50）
      * @return 场馆只读列表
      */
-    List<AgentVenueDTO> listVenues(Integer status, int limit);
+    List<AgentVenueDTO> listVenues(Integer status, String keyword, int limit);
 }

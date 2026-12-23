@@ -35,7 +35,8 @@ public class AgentVenueToolController extends BaseController {
     @GetMapping("/venues")
     public Result<List<AgentVenueDTO>> listVenues(
             @RequestParam(value = "status", required = false) @Min(0) @Max(2) Integer status,
+            @RequestParam(value = "keyword", required = false) String keyword,
             @RequestParam(value = "limit", required = false, defaultValue = "20") @Min(1) @Max(50) int limit) {
-        return success(agentVenueToolService.listVenues(status, limit));
+        return success(agentVenueToolService.listVenues(status, keyword, limit));
     }
 }

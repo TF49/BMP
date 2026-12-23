@@ -222,4 +222,16 @@ public interface CourseMapper {
     List<Map<String, Object>> sumWeeklyCapacityStats(@Param("venueId") Long venueId,
                                                      @Param("startDate") LocalDate startDate,
                                                      @Param("endDate") LocalDate endDate);
+
+    @Select("SELECT COUNT(*) FROM biz_course WHERE court_id = #{courtId} AND del_flag = 0 AND status IN (1, 2) " +
+            "AND course_date = #{courseDate} AND start_time < #{endTime} AND end_time > #{startTime}")
+    int countOccupying(@Param("courtId") Long courtId,
+                       @Param("courseDate") LocalDate courseDate,
+                       @Param("startTime") LocalTime startTime,
+                       @Param("endTime") LocalTime endTime);
+
+    @Select("SELECT start_time AS startTime, end_time AS endTime FROM biz_course " +
+            "WHERE court_id = #{courtId} AND course_date = #{courseDate} AND del_flag = 0 AND status IN (1, 2)")
+    List<Map<String, Object>> findOccupyingSlots(@Param("courtId") Long courtId,
+                                                 @Param("courseDate") LocalDate courseDate);
 }

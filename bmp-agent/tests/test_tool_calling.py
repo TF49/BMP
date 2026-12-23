@@ -356,6 +356,7 @@ async def test_booking_native_tool_calling_discovers_and_stops_at_confirm_gate()
         total_amount=Decimal("160.00"),
         line_items=[],
         available=True,
+        lock_token="tc-lock-1",
     )
     booking_tool.create_pending.return_value = BookingCreateResult(
         booking_id=888,

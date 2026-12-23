@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -31,11 +32,15 @@ public class AgentVenueToolServiceImpl implements AgentVenueToolService {
     }
 
     @Override
-    public List<AgentVenueDTO> listVenues(Integer status, int limit) {
+    public List<AgentVenueDTO> listVenues(Integer status, String keyword, int limit) {
         if (status != null && !ALLOWED_STATUS.contains(status)) {
             throw new BusinessException(400, "场馆状态参数不合法");
         }
         int effectiveLimit = clampLimit(limit);
+        String normalizedKeyword = keyword == null ? null : keyword.trim().toLowerCase(Locale.ROOT);
+        if (normalizedKeyword != null && normalizedKeyword.isEmpty()) {
+            normalizedKeyword = null;
+        }
 
         List<Venue> source = resolveScopedVenues();
         List<AgentVenueDTO> result = new ArrayList<>();
@@ -45,6 +50,12 @@ public class AgentVenueToolServiceImpl implements AgentVenueToolService {
             }
             if (status != null && !status.equals(venue.getStatus())) {
                 continue;
+            }
+            if (normalizedKeyword != null) {
+                String name = venue.getVenueName() == null ? "" : venue.getVenueName().toLowerCase(Locale.ROOT);
+                if (!name.contains(normalizedKeyword)) {
+                    continue;
+                }
             }
             result.add(toDto(venue));
             if (result.size() >= effectiveLimit) {

@@ -88,6 +88,13 @@ public class Booking {
     private Integer duration;
 
     /**
+     * 本单人数。拼场计入场地容量，包场不占用拼场名额。
+     */
+    @Min(value = 1, message = "预约人数至少为1")
+    @Max(value = 20, message = "预约人数不能超过20")
+    private Integer playerCount;
+
+    /**
      * 定价模式
      */
     @Pattern(regexp = "^(PACKAGE_HOUR|SHARED_HOUR|SHARED_TIME)$", message = "定价模式不正确")

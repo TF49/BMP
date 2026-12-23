@@ -21,6 +21,8 @@ public class AgentBookingQuoteResultDTO {
     private String endTime;
     private String bookingMode;
     private String pricingMode;
+    /** 本单人数。拼场计入容量，默认 1。 */
+    private Integer playerCount;
     /** 计费时长（小时，不足 1 小时进位）。 */
     private Integer duration;
     /** 报价总金额（服务端计算）。 */
@@ -29,6 +31,10 @@ public class AgentBookingQuoteResultDTO {
     private List<AgentBookingLineItemDTO> lineItems;
     /** 所选时段是否可预约。 */
     private boolean available;
+    /** 报价短锁令牌，创建待支付订单时必须原样带回。 */
+    private String lockToken;
+    /** 短锁到期时间。 */
+    private String lockExpiresAt;
 
     public Long getVenueId() {
         return venueId;
@@ -86,6 +92,14 @@ public class AgentBookingQuoteResultDTO {
         this.pricingMode = pricingMode;
     }
 
+    public Integer getPlayerCount() {
+        return playerCount;
+    }
+
+    public void setPlayerCount(Integer playerCount) {
+        this.playerCount = playerCount;
+    }
+
     public Integer getDuration() {
         return duration;
     }
@@ -116,6 +130,22 @@ public class AgentBookingQuoteResultDTO {
 
     public void setAvailable(boolean available) {
         this.available = available;
+    }
+
+    public String getLockToken() {
+        return lockToken;
+    }
+
+    public void setLockToken(String lockToken) {
+        this.lockToken = lockToken;
+    }
+
+    public String getLockExpiresAt() {
+        return lockExpiresAt;
+    }
+
+    public void setLockExpiresAt(String lockExpiresAt) {
+        this.lockExpiresAt = lockExpiresAt;
     }
 
     /** 单块场地的定价明细。 */

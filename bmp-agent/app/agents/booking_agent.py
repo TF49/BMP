@@ -12,7 +12,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from datetime import date as date_cls
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import time as time_cls
 from typing import Any, TypedDict, cast
 from uuid import uuid4
@@ -87,6 +87,7 @@ class BookingSlots(BaseModel):
     end_time: str | None = Field(default=None)
     booking_mode: str | None = Field(default=None)
     pricing_mode: str | None = Field(default=None)
+    player_count: int | None = Field(default=None, ge=1, le=20)
 
 
 class BookingState(TypedDict, total=False):
@@ -108,8 +109,19 @@ class BookingState(TypedDict, total=False):
     turn: int
 
 
-class _BookingEmptyArgs(BaseModel):
+class _ListVenuesArgs(BaseModel):
     model_config = ConfigDict(extra="ignore")
+
+    keyword: str | None = Field(default=None, description="场馆名称关键词，不确定编号时使用")
+
+
+class _BookingFreeWindowArgs(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    venue_id: int = Field(ge=1, description="场馆 ID")
+    date: str = Field(description="预约日期 yyyy-MM-dd")
+    duration_hours: int = Field(default=1, ge=1, le=6, description="连续小时数")
+    period: str | None = Field(default=None, description="MORNING、AFTERNOON、EVENING、NIGHT，不填表示全天营业时间")
 
 
 class _BookingAvailabilityArgs(BaseModel):
@@ -129,8 +141,9 @@ class _BookingQuoteArgs(BaseModel):
     date: str = Field(description="预约日期 yyyy-MM-dd")
     start_time: str = Field(description="开始时间 HH:mm")
     end_time: str = Field(description="结束时间 HH:mm")
-    booking_mode: str | None = Field(default=None, description="预订模式（可选，如 WHOLE/SHARE）")
-    pricing_mode: str | None = Field(default=None, description="计价模式（可选）")
+    booking_mode: str | None = Field(default=None, description="预订模式，PACKAGE 包场或 SHARED 拼场")
+    pricing_mode: str | None = Field(default=None, description="计价模式：PACKAGE_HOUR、SHARED_HOUR 或 SHARED_TIME")
+    player_count: int | None = Field(default=None, ge=1, le=20, description="拼场人数，默认 1")
 
 
 def _get_booking_tool_system_prompt(prior: dict[str, Any]) -> str:
@@ -144,10 +157,11 @@ def _get_booking_tool_system_prompt(prior: dict[str, Any]) -> str:
         f"当前会话已收集的预约要素：{prior_desc}。\n\n"
         "【核心规则】\n"
         "1. 金额一律由 Java 后端报价接口 `quote_booking` 计算，严禁自行估算或编造价格。\n"
-        "2. 当用户提供了场馆名称而非编号时，先调用 `list_venues` 查找对应 `venue_id`。\n"
-        "3. 当用户未指定具体场地号或想了解空场时，调用 `query_availability` 查询空余场地；若目标时段满场，可主动尝试相邻时段（前后 1~2 小时）并向用户推荐替代方案。\n"
-        "4. 一旦场馆、日期、起止时间和至少一块可用场地齐备，立即调用 `quote_booking` 获取权威报价（系统将自动弹出人工确认卡片；你没有且不可尝试跳过确认直接建单）。\n"
-        "5. 若仍有关键信息缺失，请用自然简洁的中文追问用户缺失的要素。"
+        "2. 当用户提供了场馆名称而非编号时，先调用 `list_venues`，可传 keyword 按名称查找 `venue_id`。\n"
+        "3. 用户只说“今晚”或“有空吗”时，调用 `query_free_windows`；已经给出起止时间时调用 `query_availability`。不可订原因以 unavailableReasonText 为准，已有拼场但仍有余位时不要说满场。\n"
+        "4. 预约模式只能是 PACKAGE（包场）或 SHARED（拼场）。拼场按每人计费、包场按整场计费，总价只转述 quote_booking 返回的 totalAmount。\n"
+        "5. 场馆、日期、起止时间和至少一块可用场地齐备后，立即调用 `quote_booking`。系统会弹出确认卡片，不能跳过确认直接建单。\n"
+        "6. 仍缺关键信息时，用简短中文追问一项。"
     )
 
 
@@ -598,10 +612,11 @@ class BookingAgent:
         if self._venue_tool is not None:
             venue_tool = self._venue_tool
 
-            async def _list_venues(_args: _BookingEmptyArgs) -> ToolExecutionOutcome:
+            async def _list_venues(args: _ListVenuesArgs) -> ToolExecutionOutcome:
                 venues = await venue_tool.list_venues(
                     context_token=token,
                     trace_id=trace_id,
+                    keyword=args.keyword,
                 )
                 return ToolExecutionOutcome(
                     content=json.dumps(
@@ -613,8 +628,8 @@ class BookingAgent:
             tools.append(
                 RegisteredTool(
                     name="list_venues",
-                    description="查询营业中的羽毛球场馆列表（获取场馆 ID、名称、地址和营业时间）。",
-                    args_model=_BookingEmptyArgs,
+                    description="按名称关键词查询场馆，返回场馆 ID、名称、地址和营业时间。",
+                    args_model=_ListVenuesArgs,
                     handler=_list_venues,
                     progress_label="🏟️ 正在查询营业中的场馆…",
                 )
@@ -660,6 +675,39 @@ class BookingAgent:
                 )
             )
 
+            async def _query_free_windows(args: _BookingFreeWindowArgs) -> ToolExecutionOutcome:
+                windows = await court_tool.query_free_windows(
+                    venue_id=args.venue_id,
+                    date=date_cls.fromisoformat(args.date),
+                    duration_hours=args.duration_hours,
+                    period=args.period,
+                    context_token=token,
+                    trace_id=trace_id,
+                )
+                return ToolExecutionOutcome(
+                    content=json.dumps(
+                        [w.model_dump(mode="json", by_alias=True) for w in windows],
+                        ensure_ascii=False,
+                    ),
+                    artifacts={
+                        "partial_slots": {
+                            "venue_id": args.venue_id,
+                            "date": args.date,
+                        }
+                    },
+                )
+
+            tools.append(
+                RegisteredTool(
+                    name="query_free_windows",
+                    description="按营业时间扫描连续可订时段，适合用户只说“今晚有场吗”时查询；"
+                    "period 可选 MORNING/AFTERNOON/EVENING/NIGHT。",
+                    args_model=_BookingFreeWindowArgs,
+                    handler=_query_free_windows,
+                    progress_label="🗓️ 正在查找可预约时段…",
+                )
+            )
+
         async def _quote_booking(args: _BookingQuoteArgs) -> ToolExecutionOutcome:
             quote = await self._booking_tool.quote(
                 venue_id=args.venue_id,
@@ -669,6 +717,7 @@ class BookingAgent:
                 end_time=args.end_time,
                 booking_mode=args.booking_mode,
                 pricing_mode=args.pricing_mode,
+                player_count=args.player_count,
                 context_token=token,
                 trace_id=trace_id,
             )
@@ -684,6 +733,8 @@ class BookingAgent:
                 quoted_slots["booking_mode"] = args.booking_mode
             if args.pricing_mode:
                 quoted_slots["pricing_mode"] = args.pricing_mode
+            if args.player_count is not None:
+                quoted_slots["player_count"] = args.player_count
             return ToolExecutionOutcome(
                 content=json.dumps(quote_dump, ensure_ascii=False),
                 artifacts={
@@ -806,7 +857,7 @@ class BookingAgent:
         for offset in offsets:
             new_st_hour = target_start.hour + offset
             new_et_hour = new_st_hour + duration_hours
-            if new_st_hour < 8 or new_et_hour > 22:
+            if new_st_hour < 0 or new_et_hour > 23:
                 continue
             try:
                 st = time_cls(new_st_hour, target_start.minute)
@@ -843,6 +894,7 @@ class BookingAgent:
         trace_id = str(state.get("trace_id", "")) or get_trace_id()
         prequoted = state.get("quoted_result")
 
+        quoted_player_count = slots.get("player_count")
         if isinstance(prequoted, dict) and prequoted.get("totalAmount") is not None:
             quote_dump = prequoted
         else:
@@ -855,6 +907,7 @@ class BookingAgent:
                     end_time=str(slots["end_time"]),
                     booking_mode=slots.get("booking_mode"),
                     pricing_mode=slots.get("pricing_mode"),
+                    player_count=slots.get("player_count"),
                     context_token=token,
                     trace_id=trace_id,
                 )
@@ -909,6 +962,38 @@ class BookingAgent:
                 "tool_calls": ["quote"],
             }
 
+        if _needs_lock_refresh(quote_dump):
+            # 报价卡片缺失 lockToken 或短锁已过期（含 10 秒安全缓冲），确认前重新报价换取新锁。
+            try:
+                quote = await self._booking_tool.quote(
+                    venue_id=int(slots["venue_id"]),
+                    court_ids=[int(c) for c in slots["court_ids"]],
+                    date=str(slots["date"]),
+                    start_time=str(slots["start_time"]),
+                    end_time=str(slots["end_time"]),
+                    booking_mode=slots.get("booking_mode"),
+                    pricing_mode=slots.get("pricing_mode"),
+                    player_count=slots.get("player_count"),
+                    context_token=token,
+                    trace_id=trace_id,
+                )
+                quote_dump = quote.model_dump(mode="json", by_alias=True)
+            except ToolError as exc:
+                return {
+                    "phase": "collecting",
+                    "response": f"当前报价已过期（{exc}），请重新选择时段或场地。",
+                    "requires_action": False,
+                    "tool_calls": ["quote"],
+                }
+            if not quote_dump.get("available", True) or not quote_dump.get("lockToken"):
+                return {
+                    "phase": "collecting",
+                    "response": "当前时段刚刚被其他用户占用或暂不可预约，请重新选择时段或场地。",
+                    "requires_action": False,
+                    "tool_calls": ["quote"],
+                }
+        quoted_player_count = quote_dump.get("playerCount", quoted_player_count)
+
         try:
             create_kwargs: dict[str, Any] = {
                 "venue_id": int(slots["venue_id"]),
@@ -921,6 +1006,8 @@ class BookingAgent:
                 "idempotency_key": key,
                 "context_token": token,
                 "trace_id": trace_id,
+                "lock_token": quote_dump.get("lockToken"),
+                "player_count": slots.get("player_count", quoted_player_count),
             }
             if remark is not None:
                 create_kwargs["remark"] = remark
@@ -944,6 +1031,20 @@ class BookingAgent:
             "references": [created],
             "tool_calls": ["quote", "create_pending"],
         }
+
+
+def _needs_lock_refresh(quote_dump: dict[str, Any]) -> bool:
+    if not quote_dump.get("lockToken"):
+        return True
+    expires_raw = quote_dump.get("lockExpiresAt")
+    if not isinstance(expires_raw, str) or not expires_raw.strip():
+        return False
+    try:
+        expires_at = datetime.fromisoformat(expires_raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    now = datetime.now(expires_at.tzinfo) if expires_at.tzinfo is not None else datetime.now()
+    return expires_at <= now + timedelta(seconds=10)
 
 
 def _new_idempotency_key() -> str:

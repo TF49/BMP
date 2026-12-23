@@ -1,18 +1,27 @@
 package com.badminton.bmp.modules.agent.service.impl;
 
 import com.badminton.bmp.common.exception.BusinessException;
+import com.badminton.bmp.common.exception.ResourceNotFoundException;
 import com.badminton.bmp.common.util.SecurityUtils;
 import com.badminton.bmp.modules.agent.dto.AgentSupportHandoffCreateDTO;
 import com.badminton.bmp.modules.agent.dto.AgentSupportHandoffDTO;
 import com.badminton.bmp.modules.agent.dto.AgentSupportPriceDTO;
 import com.badminton.bmp.modules.agent.dto.AgentSupportVenueDTO;
 import com.badminton.bmp.modules.agent.service.AgentSupportToolService;
+import com.badminton.bmp.modules.court.entity.Court;
+import com.badminton.bmp.modules.court.service.CourtService;
+import com.badminton.bmp.modules.court.service.CourtSlotAssessment;
+import com.badminton.bmp.modules.court.service.CourtSlotAssessmentService;
 import com.badminton.bmp.modules.venue.entity.Venue;
 import com.badminton.bmp.modules.venue.service.VenueService;
+import com.badminton.bmp.modules.venue.support.OpenHours;
+import com.badminton.bmp.modules.venue.support.VenueOpenHoursResolver;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -26,10 +35,21 @@ import java.util.UUID;
 @Service
 public class AgentSupportToolServiceImpl implements AgentSupportToolService {
 
-    private final VenueService venueService;
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm");
 
-    public AgentSupportToolServiceImpl(VenueService venueService) {
+    private final VenueService venueService;
+    private final CourtService courtService;
+    private final CourtSlotAssessmentService assessmentService;
+    private final VenueOpenHoursResolver openHoursResolver;
+
+    public AgentSupportToolServiceImpl(VenueService venueService,
+                                       CourtService courtService,
+                                       CourtSlotAssessmentService assessmentService,
+                                       VenueOpenHoursResolver openHoursResolver) {
         this.venueService = venueService;
+        this.courtService = courtService;
+        this.assessmentService = assessmentService;
+        this.openHoursResolver = openHoursResolver;
     }
 
     @Override
@@ -37,27 +57,35 @@ public class AgentSupportToolServiceImpl implements AgentSupportToolService {
         Long targetId = venueId != null ? venueId : 1L;
         enforceVenueScope(targetId);
         Venue venue = venueService.findById(targetId);
+        if (venue == null) {
+            throw new ResourceNotFoundException("场馆不存在");
+        }
 
-
-        String venueName = venue != null ? venue.getVenueName() : "BMP智能羽毛球馆";
-        boolean isOpen = venue == null || (venue.getStatus() != null && venue.getStatus() == 1);
+        String venueName = venue.getVenueName();
+        boolean isOpen = venue.getStatus() != null && venue.getStatus() == 1;
         String status = isOpen ? "open" : "closed";
 
         Map<String, String> hours = new HashMap<>();
-        if (venue != null && venue.getBusinessHours() != null && venue.getBusinessHours().contains("-")) {
-            String[] parts = venue.getBusinessHours().split("-");
-            hours.put("open", parts[0].trim());
-            hours.put("close", parts[1].trim());
+        OpenHours openHours = openHoursResolver.resolve(venue, LocalDate.now());
+        if (openHours.configured()) {
+            hours.put("open", openHours.open().format(CLOCK));
+            hours.put("close", openHours.close().format(CLOCK));
         } else {
-            hours.put("open", "09:00");
-            hours.put("close", "22:00");
+            hours.put("open", "");
+            hours.put("close", "");
         }
 
-        int totalCourts = venue != null ? venueService.countCourtsByVenueId(targetId) : 10;
-        if (totalCourts <= 0) {
-            totalCourts = 10;
+        List<Court> courts = courtService.findAll(targetId, null, null, 1, 500);
+        List<Court> activeCourts = new ArrayList<>();
+        if (courts != null) {
+            for (Court court : courts) {
+                if (court != null && (court.getStatus() == null || court.getStatus() != 0)) {
+                    activeCourts.add(court);
+                }
+            }
         }
-        int availableCourts = Math.max(1, (int) (totalCourts * 0.7));
+        int totalCourts = activeCourts.size();
+        int availableCourts = countAvailableNow(activeCourts);
 
         String nowIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now());
 
@@ -76,12 +104,30 @@ public class AgentSupportToolServiceImpl implements AgentSupportToolService {
     public AgentSupportPriceDTO getVenuePrices(Long venueId) {
         Long targetId = venueId != null ? venueId : 1L;
         enforceVenueScope(targetId);
+        Venue venue = venueService.findById(targetId);
+        if (venue == null) {
+            throw new ResourceNotFoundException("场馆不存在");
+        }
 
         List<AgentSupportPriceDTO.PriceItem> priceList = new ArrayList<>();
-        priceList.add(new AgentSupportPriceDTO.PriceItem("塑胶", "工作日 09:00-18:00", new BigDecimal("40.00"), "小时"));
-        priceList.add(new AgentSupportPriceDTO.PriceItem("塑胶", "工作日 18:00-22:00", new BigDecimal("60.00"), "小时"));
-        priceList.add(new AgentSupportPriceDTO.PriceItem("塑胶", "周末 09:00-22:00", new BigDecimal("80.00"), "小时"));
-        priceList.add(new AgentSupportPriceDTO.PriceItem("木地板", "全天 09:00-22:00", new BigDecimal("100.00"), "小时"));
+        List<Court> courts = courtService.findAll(targetId, null, null, 1, 500);
+        if (courts != null) {
+            for (Court court : courts) {
+                if (court == null) {
+                    continue;
+                }
+                String name = court.getCourtName() != null ? court.getCourtName() : court.getCourtCode();
+                if (Boolean.TRUE.equals(court.getEnablePackageHour()) && court.getPackagePricePerHour() != null) {
+                    priceList.add(new AgentSupportPriceDTO.PriceItem(name, "包场按小时", court.getPackagePricePerHour(), "小时"));
+                }
+                if (Boolean.TRUE.equals(court.getEnableSharedHour()) && court.getSharedPricePerHour() != null) {
+                    priceList.add(new AgentSupportPriceDTO.PriceItem(name, "拼场按小时", court.getSharedPricePerHour(), "人·小时"));
+                }
+                if (Boolean.TRUE.equals(court.getEnableSharedTime()) && court.getSharedPricePerTime() != null) {
+                    priceList.add(new AgentSupportPriceDTO.PriceItem(name, "拼场按次", court.getSharedPricePerTime(), "人·次"));
+                }
+            }
+        }
 
         String nowIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now());
 
@@ -113,6 +159,28 @@ public class AgentSupportToolServiceImpl implements AgentSupportToolService {
                 5,
                 nowIso
         );
+    }
+
+    private int countAvailableNow(List<Court> courts) {
+        if (courts == null || courts.isEmpty()) {
+            return 0;
+        }
+        LocalTime now = LocalTime.now();
+        if (now.equals(LocalTime.MAX)) {
+            return 0;
+        }
+        LocalTime probeEnd = now.isAfter(LocalTime.of(23, 59, 58)) ? LocalTime.MAX : now.plusSeconds(1);
+        int available = 0;
+        for (Court court : courts) {
+            if (court == null || (court.getStatus() != null && court.getStatus() == 0)) {
+                continue;
+            }
+            CourtSlotAssessment assessment = assessmentService.assess(court, LocalDate.now(), now, probeEnd, null);
+            if (assessment.isAvailable()) {
+                available++;
+            }
+        }
+        return available;
     }
 
     private void enforceVenueScope(Long venueId) {

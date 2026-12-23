@@ -14,6 +14,7 @@ import com.badminton.bmp.modules.booking.entity.Booking;
 import com.badminton.bmp.modules.booking.entity.BookingCourt;
 import com.badminton.bmp.modules.booking.service.BookingService;
 import com.badminton.bmp.modules.booking.service.BookingService.BookingQuotation;
+import com.badminton.bmp.modules.booking.service.BookingSlotLockService;
 import com.badminton.bmp.modules.venue.entity.Venue;
 import com.badminton.bmp.modules.venue.service.VenueService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -56,6 +57,7 @@ class AgentBookingToolControllerTest {
     private BookingService bookingService;
     private VenueService venueService;
     private AgentActionIdempotencyService idempotencyService;
+    private BookingSlotLockService bookingSlotLockService;
     private AgentBookingToolController controller;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -66,8 +68,11 @@ class AgentBookingToolControllerTest {
         bookingService = Mockito.mock(BookingService.class);
         venueService = Mockito.mock(VenueService.class);
         idempotencyService = Mockito.mock(AgentActionIdempotencyService.class);
+        bookingSlotLockService = Mockito.mock(BookingSlotLockService.class);
+        when(bookingSlotLockService.acquire(anyLong(), any(), any(), any(), any()))
+                .thenReturn(new BookingSlotLockService.Grant("token-1", java.time.LocalDateTime.now().plusMinutes(8)));
         AgentBookingToolServiceImpl service =
-                new AgentBookingToolServiceImpl(bookingService, venueService, idempotencyService);
+                new AgentBookingToolServiceImpl(bookingService, venueService, idempotencyService, bookingSlotLockService);
         controller = new AgentBookingToolController(service);
 
         securityUtils = Mockito.mockStatic(SecurityUtils.class);
@@ -97,6 +102,7 @@ class AgentBookingToolControllerTest {
         assertEquals(1, data.getLineItems().size());
         assertEquals(new BigDecimal("120.00"), data.getLineItems().get(0).getLineAmount());
         assertEquals(VENUE_ID, data.getVenueId());
+        assertEquals("token-1", data.getLockToken());
     }
 
     @Test
@@ -195,6 +201,7 @@ class AgentBookingToolControllerTest {
         AgentBookingCreateRequestDTO request = new AgentBookingCreateRequestDTO();
         applyCommonRequest(request);
         request.setRemark("agent 代订");
+        request.setLockToken("token-1");
         return request;
     }
 

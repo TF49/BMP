@@ -34,13 +34,17 @@ class VenueTool:
         context_token: str,
         trace_id: str,
         status: int | None = None,
+        keyword: str | None = None,
         limit: int = 20,
     ) -> list[VenueSummary]:
+        params: dict[str, Any] = {"status": status, "limit": limit}
+        if keyword:
+            params["keyword"] = keyword
         data = await self._client.get(
             _VENUES_PATH,
             context_token=context_token,
             trace_id=trace_id,
-            params={"status": status, "limit": limit},
+            params=params,
         )
         return _parse_venues(data)
 

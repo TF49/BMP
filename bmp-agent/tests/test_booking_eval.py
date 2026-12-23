@@ -68,6 +68,7 @@ class _EvalFakeBookingTool:
             total_amount=self.quoted_amount,
             line_items=[],
             available=True,
+            lock_token="eval-lock-1",
         )
 
     async def create_pending(self, **kwargs: Any) -> BookingCreateResult:

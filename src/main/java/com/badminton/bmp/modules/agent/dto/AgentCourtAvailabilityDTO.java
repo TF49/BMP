@@ -25,6 +25,22 @@ public class AgentCourtAvailabilityDTO {
     private String startTime;
     /** 查询结束时间 HH:mm。 */
     private String endTime;
+    /** 不可订原因代码。可订时为空。 */
+    private String unavailableReason;
+    private String unavailableReasonText;
+    private String occupancyHint;
+    private boolean availableForPackage;
+    private boolean availableForShared;
+    private boolean scheduleConfigured;
+    private Integer capacity;
+    private Integer sharedPlayers;
+    private Integer remainingSharedPlayers;
+    private java.math.BigDecimal packagePricePerHour;
+    private java.math.BigDecimal sharedPricePerHour;
+    private java.math.BigDecimal sharedPricePerTime;
+    private Boolean enablePackageHour;
+    private Boolean enableSharedHour;
+    private Boolean enableSharedTime;
 
     public AgentCourtAvailabilityDTO() {
     }
@@ -108,4 +124,35 @@ public class AgentCourtAvailabilityDTO {
     public void setEndTime(String endTime) {
         this.endTime = endTime;
     }
+
+    public String getUnavailableReason() { return unavailableReason; }
+    public void setUnavailableReason(String unavailableReason) { this.unavailableReason = unavailableReason; }
+    public String getUnavailableReasonText() { return unavailableReasonText; }
+    public void setUnavailableReasonText(String unavailableReasonText) { this.unavailableReasonText = unavailableReasonText; }
+    public String getOccupancyHint() { return occupancyHint; }
+    public void setOccupancyHint(String occupancyHint) { this.occupancyHint = occupancyHint; }
+    public boolean isAvailableForPackage() { return availableForPackage; }
+    public void setAvailableForPackage(boolean availableForPackage) { this.availableForPackage = availableForPackage; }
+    public boolean isAvailableForShared() { return availableForShared; }
+    public void setAvailableForShared(boolean availableForShared) { this.availableForShared = availableForShared; }
+    public boolean isScheduleConfigured() { return scheduleConfigured; }
+    public void setScheduleConfigured(boolean scheduleConfigured) { this.scheduleConfigured = scheduleConfigured; }
+    public Integer getCapacity() { return capacity; }
+    public void setCapacity(Integer capacity) { this.capacity = capacity; }
+    public Integer getSharedPlayers() { return sharedPlayers; }
+    public void setSharedPlayers(Integer sharedPlayers) { this.sharedPlayers = sharedPlayers; }
+    public Integer getRemainingSharedPlayers() { return remainingSharedPlayers; }
+    public void setRemainingSharedPlayers(Integer remainingSharedPlayers) { this.remainingSharedPlayers = remainingSharedPlayers; }
+    public java.math.BigDecimal getPackagePricePerHour() { return packagePricePerHour; }
+    public void setPackagePricePerHour(java.math.BigDecimal packagePricePerHour) { this.packagePricePerHour = packagePricePerHour; }
+    public java.math.BigDecimal getSharedPricePerHour() { return sharedPricePerHour; }
+    public void setSharedPricePerHour(java.math.BigDecimal sharedPricePerHour) { this.sharedPricePerHour = sharedPricePerHour; }
+    public java.math.BigDecimal getSharedPricePerTime() { return sharedPricePerTime; }
+    public void setSharedPricePerTime(java.math.BigDecimal sharedPricePerTime) { this.sharedPricePerTime = sharedPricePerTime; }
+    public Boolean getEnablePackageHour() { return enablePackageHour; }
+    public void setEnablePackageHour(Boolean enablePackageHour) { this.enablePackageHour = enablePackageHour; }
+    public Boolean getEnableSharedHour() { return enableSharedHour; }
+    public void setEnableSharedHour(Boolean enableSharedHour) { this.enableSharedHour = enableSharedHour; }
+    public Boolean getEnableSharedTime() { return enableSharedTime; }
+    public void setEnableSharedTime(Boolean enableSharedTime) { this.enableSharedTime = enableSharedTime; }
 }

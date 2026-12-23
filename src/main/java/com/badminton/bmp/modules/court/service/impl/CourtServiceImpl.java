@@ -3,14 +3,15 @@ package com.badminton.bmp.modules.court.service.impl;
 import com.badminton.bmp.modules.court.cache.CourtEntityCache;
 import com.badminton.bmp.modules.court.dto.CourtBookingUserDTO;
 import com.badminton.bmp.modules.court.entity.Court;
+import com.badminton.bmp.modules.court.mapper.CourtBlockMapper;
 import com.badminton.bmp.modules.court.mapper.CourtMapper;
 import com.badminton.bmp.modules.court.service.CourtService;
+import com.badminton.bmp.modules.venue.support.OpenHours;
+import com.badminton.bmp.modules.venue.support.VenueOpenHoursResolver;
 import org.springframework.cache.annotation.CacheEvict;
 import com.badminton.bmp.modules.course.mapper.CourseMapper;
 import com.badminton.bmp.modules.venue.entity.Venue;
-import com.badminton.bmp.modules.venue.entity.VenueSchedule;
 import com.badminton.bmp.modules.venue.mapper.VenueMapper;
-import com.badminton.bmp.modules.venue.service.VenueScheduleService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,11 +33,6 @@ import java.util.*;
  */
 @Service
 public class CourtServiceImpl implements CourtService {
-    private static final int BUSINESS_OPEN_HOUR = 8;
-    private static final int BUSINESS_CLOSE_HOUR = 22;
-    private static final String SCHEDULE_WORKDAY = "WORKDAY";
-    private static final String SCHEDULE_WEEKEND = "WEEKEND";
-    private static final String SCHEDULE_HOLIDAY = "HOLIDAY";
     private static final double LOW_UTILIZATION_THRESHOLD = 0.30D;
     private static final double HIGH_UTILIZATION_THRESHOLD = 0.85D;
 
@@ -50,9 +46,6 @@ public class CourtServiceImpl implements CourtService {
     private VenueMapper venueMapper;
 
     @Autowired
-    private VenueScheduleService venueScheduleService;
-
-    @Autowired
     private BookingMapper bookingMapper;
 
     @Autowired
@@ -60,6 +53,12 @@ public class CourtServiceImpl implements CourtService {
 
     @Autowired
     private CourseMapper courseMapper;
+
+    @Autowired
+    private CourtBlockMapper courtBlockMapper;
+
+    @Autowired
+    private VenueOpenHoursResolver openHoursResolver;
 
     @Override
     public Court findById(Long id) {
@@ -169,6 +168,7 @@ public class CourtServiceImpl implements CourtService {
         }
 
         applyDefaultMarketingFlags(court);
+        applyCapacity(court, null);
         validateMarketingConfig(court);
 
         return courtMapper.insert(court);
@@ -249,11 +249,15 @@ public class CourtServiceImpl implements CourtService {
         if (court.getEnableSharedTime() == null) {
             court.setEnableSharedTime(existingCourt.getEnableSharedTime());
         }
+        if (court.getCapacity() == null) {
+            court.setCapacity(existingCourt.getCapacity());
+        }
         if (court.getStatus() == null) {
             court.setStatus(existingCourt.getStatus());
         }
 
         applyDefaultMarketingFlags(court);
+        applyCapacity(court, existingCourt);
         validateMarketingConfig(court);
 
         // 设置更新时间
@@ -555,10 +559,8 @@ public class CourtServiceImpl implements CourtService {
             return result;
         }
         for (Map<String, Object> row : rows) {
-            int occupiedMinutes = Math.max(0, toInt(row.get("occupiedMinutes")));
             Long venueId = toLongObject(row.get("venueId"));
             int availableMinutes = resolveAvailableMinutes(queryDate, venueId, availableMinutesByVenue);
-            double utilizationRate = availableMinutes > 0 ? occupiedMinutes * 1.0D / availableMinutes : 0D;
             Map<String, Object> item = new HashMap<>();
             Long courtId = toLong(row.get("courtId"));
             String courtName = row.get("courtName") != null && !String.valueOf(row.get("courtName")).trim().isEmpty()
@@ -566,93 +568,157 @@ public class CourtServiceImpl implements CourtService {
                     : String.valueOf(row.get("courtCode"));
             item.put("courtId", courtId);
             item.put("courtName", courtName);
-            item.put("occupiedMinutes", occupiedMinutes);
-            item.put("availableMinutes", availableMinutes);
-            item.put("utilizationRate", Math.round(utilizationRate * 1000D) / 1000D);
-            item.put("status", buildUtilizationStatus(utilizationRate, toInt(row.get("status"))));
+            if (availableMinutes < 0) {
+                item.put("occupiedMinutes", 0);
+                item.put("availableMinutes", 0);
+                item.put("utilizationRate", 0D);
+                item.put("status", "unconfigured");
+                item.put("scheduleConfigured", false);
+            } else {
+                OpenHours hours = resolveOpenHours(queryDate, venueId);
+                int occupiedMinutes = computeMergedOccupiedMinutes(courtId, queryDate, hours);
+                double utilizationRate = availableMinutes > 0
+                        ? Math.min(1.0D, occupiedMinutes * 1.0D / availableMinutes)
+                        : 0D;
+                item.put("occupiedMinutes", occupiedMinutes);
+                item.put("availableMinutes", availableMinutes);
+                item.put("utilizationRate", Math.round(utilizationRate * 1000D) / 1000D);
+                item.put("status", buildUtilizationStatus(utilizationRate, toInt(row.get("status"))));
+                item.put("scheduleConfigured", true);
+            }
             result.add(item);
         }
         return result;
     }
 
+    private OpenHours resolveOpenHours(LocalDate queryDate, Long venueId) {
+        if (venueId == null) {
+            return OpenHours.missing();
+        }
+        Venue venue = venueMapper.findById(venueId);
+        return openHoursResolver.resolve(venue, queryDate);
+    }
+
+    /**
+     * 计算场地在营业时间内的真实占用分钟数：汇总预约、排课与维护时段后做区间合并去重，
+     * 防止同一小时多笔拼场单重复累加导致利用率超过 100%。
+     */
+    private int computeMergedOccupiedMinutes(Long courtId, LocalDate queryDate, OpenHours hours) {
+        if (courtId == null || !hours.configured()) {
+            return 0;
+        }
+        List<int[]> intervals = new ArrayList<>();
+        int openMin = hours.open().getHour() * 60 + hours.open().getMinute();
+        int closeMin = hours.close().getHour() * 60 + hours.close().getMinute();
+        collectIntervals(intervals, courtMapper.findTodayBookingUsers(courtId, queryDate), openMin, closeMin);
+        collectIntervals(intervals, courseMapper.findOccupyingSlots(courtId, queryDate), openMin, closeMin);
+        for (var block : courtBlockMapper.findByCourtAndRange(courtId, queryDate, queryDate)) {
+            addClippedInterval(intervals, block.getStartTime(), block.getEndTime(), openMin, closeMin);
+        }
+        if (intervals.isEmpty()) {
+            return 0;
+        }
+        intervals.sort(Comparator.comparingInt(a -> a[0]));
+        int total = 0;
+        int curStart = intervals.get(0)[0];
+        int curEnd = intervals.get(0)[1];
+        for (int i = 1; i < intervals.size(); i++) {
+            int[] next = intervals.get(i);
+            if (next[0] <= curEnd) {
+                curEnd = Math.max(curEnd, next[1]);
+            } else {
+                total += curEnd - curStart;
+                curStart = next[0];
+                curEnd = next[1];
+            }
+        }
+        return total + (curEnd - curStart);
+    }
+
+    private void collectIntervals(List<int[]> target, List<Map<String, Object>> rows, int openMin, int closeMin) {
+        if (rows == null) {
+            return;
+        }
+        for (Map<String, Object> row : rows) {
+            Object startObj = row.get("start_time") != null ? row.get("start_time") : row.get("startTime");
+            Object endObj = row.get("end_time") != null ? row.get("end_time") : row.get("endTime");
+            LocalTime start = parseLocalTimeQuietly(startObj);
+            LocalTime end = parseLocalTimeQuietly(endObj);
+            addClippedInterval(target, start, end, openMin, closeMin);
+        }
+    }
+
+    private void addClippedInterval(List<int[]> target, LocalTime start, LocalTime end, int openMin, int closeMin) {
+        if (start == null || end == null) {
+            return;
+        }
+        int s = Math.max(openMin, start.getHour() * 60 + start.getMinute());
+        int e = Math.min(closeMin, end.getHour() * 60 + end.getMinute());
+        if (e > s) {
+            target.add(new int[]{s, e});
+        }
+    }
+
+    private LocalTime parseLocalTimeQuietly(Object timeObj) {
+        if (timeObj instanceof LocalTime lt) {
+            return lt;
+        }
+        if (timeObj instanceof java.sql.Time sqlTime) {
+            return sqlTime.toLocalTime();
+        }
+        if (timeObj == null) {
+            return null;
+        }
+        String text = timeObj.toString().trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        try {
+            return LocalTime.parse(text.length() >= 8 ? text.substring(0, 8) : text);
+        } catch (DateTimeParseException ex) {
+            return null;
+        }
+    }
+
     private int resolveAvailableMinutes(LocalDate queryDate, Long venueId, Map<Long, Integer> cache) {
         if (venueId == null) {
-            return defaultAvailableMinutes();
+            return -1;
         }
         Integer cached = cache.get(venueId);
         if (cached != null) {
             return cached;
         }
-        int availableMinutes = defaultAvailableMinutes();
-        VenueSchedule schedule = findScheduleForDate(venueId, queryDate);
-        if (schedule != null && schedule.getStartTime() != null && schedule.getEndTime() != null) {
-            availableMinutes = Math.max(0, (int) java.time.Duration.between(schedule.getStartTime(), schedule.getEndTime()).toMinutes());
-        } else {
-            Venue venue = venueMapper.findById(venueId);
-            Integer businessHoursMinutes = parseBusinessHoursMinutes(venue != null ? venue.getBusinessHours() : null);
-            if (businessHoursMinutes != null) {
-                availableMinutes = businessHoursMinutes;
-            }
-        }
+        Venue venue = venueMapper.findById(venueId);
+        OpenHours hours = openHoursResolver.resolve(venue, queryDate);
+        int availableMinutes = hours.configured()
+                ? Math.max(0, (int) java.time.Duration.between(hours.open(), hours.close()).toMinutes())
+                : -1;
         cache.put(venueId, availableMinutes);
         return availableMinutes;
     }
 
-    private VenueSchedule findScheduleForDate(Long venueId, LocalDate queryDate) {
-        List<VenueSchedule> schedules = venueScheduleService.findByVenueId(venueId);
-        if (schedules == null || schedules.isEmpty()) {
-            return null;
-        }
-        List<String> preferredTypes = new ArrayList<>();
-        if (queryDate.getDayOfWeek().getValue() >= 6) {
-            preferredTypes.add(SCHEDULE_WEEKEND);
-            preferredTypes.add(SCHEDULE_WORKDAY);
-        } else {
-            preferredTypes.add(SCHEDULE_WORKDAY);
-            preferredTypes.add(SCHEDULE_WEEKEND);
-        }
-        preferredTypes.add(SCHEDULE_HOLIDAY);
-        for (String scheduleType : preferredTypes) {
-            for (VenueSchedule schedule : schedules) {
-                if (schedule != null
-                        && Objects.equals(schedule.getIsActive(), 1)
-                        && scheduleType.equalsIgnoreCase(schedule.getScheduleType())
-                        && schedule.getStartTime() != null
-                        && schedule.getEndTime() != null) {
-                    return schedule;
-                }
+    @Override
+    public List<Map<String, Object>> getOperationSuggestions(String date) {
+        List<Map<String, Object>> suggestions = new ArrayList<>();
+        for (Map<String, Object> row : getDailyUtilization(date)) {
+            String level = String.valueOf(row.get("status"));
+            String text;
+            if ("low".equals(level)) {
+                text = "利用率低于30%，可考虑调价或改做拼场。系统不会自动改价。";
+            } else if ("high".equals(level)) {
+                text = "利用率高于85%，供给偏紧，可考虑维持现价或上调。系统不会自动改价。";
+            } else {
+                continue;
             }
+            Map<String, Object> suggestion = new HashMap<>();
+            suggestion.put("courtId", row.get("courtId"));
+            suggestion.put("courtName", row.get("courtName"));
+            suggestion.put("utilizationRate", row.get("utilizationRate"));
+            suggestion.put("level", level);
+            suggestion.put("suggestion", text);
+            suggestions.add(suggestion);
         }
-        for (VenueSchedule schedule : schedules) {
-            if (schedule != null
-                    && Objects.equals(schedule.getIsActive(), 1)
-                    && schedule.getStartTime() != null
-                    && schedule.getEndTime() != null) {
-                return schedule;
-            }
-        }
-        return null;
-    }
-
-    private Integer parseBusinessHoursMinutes(String businessHours) {
-        if (businessHours == null || businessHours.trim().isEmpty()) {
-            return null;
-        }
-        String[] parts = businessHours.trim().split("-");
-        if (parts.length != 2) {
-            return null;
-        }
-        try {
-            LocalTime start = LocalTime.parse(parts[0].trim());
-            LocalTime end = LocalTime.parse(parts[1].trim());
-            return Math.max(0, (int) java.time.Duration.between(start, end).toMinutes());
-        } catch (DateTimeParseException e) {
-            return null;
-        }
-    }
-
-    private int defaultAvailableMinutes() {
-        return Math.max(0, (BUSINESS_CLOSE_HOUR - BUSINESS_OPEN_HOUR) * 60);
+        return suggestions;
     }
 
     private String buildUtilizationStatus(double utilizationRate, int courtStatus) {
@@ -880,6 +946,15 @@ public class CourtServiceImpl implements CourtService {
         }
     }
 
+    private void applyCapacity(Court court, Court existing) {
+        if (court.getCapacity() == null) {
+            court.setCapacity(existing != null && existing.getCapacity() != null ? existing.getCapacity() : 4);
+        }
+        if (court.getCapacity() < 1 || court.getCapacity() > 20) {
+            throw new RuntimeException("拼场容量必须在1到20之间");
+        }
+    }
+
     private void applyDefaultMarketingFlags(Court court) {
         if (court.getEnablePackageHour() == null) {
             court.setEnablePackageHour(Boolean.TRUE);
@@ -927,20 +1002,31 @@ public class CourtServiceImpl implements CourtService {
         List<BookingCourt> activeBookings = bookingCourtMapper.findActiveBookingDetailsByCourtId(courtId);
         LocalDate today = LocalDate.now();
         LocalTime now = LocalTime.now();
-        // 是否有“进行中”且当前时刻在预约时段内的预约
-        for (BookingCourt b : activeBookings) {
-            if (b.getBookingStatus() != null && b.getBookingStatus() == 3
-                    && today.equals(b.getBookingDate())
-                    && b.getStartTime() != null && b.getEndTime() != null
-                    && !now.isBefore(b.getStartTime()) && now.isBefore(b.getEndTime())) {
-                courtMapper.updateStatus(courtId, 3); // 使用中
-                return;
+        LocalTime probeEnd = now.equals(LocalTime.MAX) ? now : now.plusSeconds(1);
+        boolean inUse = courseMapper.countOccupying(courtId, today, now, probeEnd) > 0
+                || courtBlockMapper.countOverlap(courtId, today, now, probeEnd) > 0;
+        boolean reservedNow = false;
+        for (BookingCourt booking : activeBookings) {
+            if (!today.equals(booking.getBookingDate())
+                    || booking.getStartTime() == null
+                    || booking.getEndTime() == null
+                    || now.isBefore(booking.getStartTime())
+                    || !now.isBefore(booking.getEndTime())) {
+                continue;
+            }
+            if (booking.getBookingStatus() != null && booking.getBookingStatus() == 3) {
+                inUse = true;
+            } else if (booking.getBookingStatus() != null
+                    && (booking.getBookingStatus() == 1 || booking.getBookingStatus() == 2)) {
+                reservedNow = true;
             }
         }
-        if (!activeBookings.isEmpty()) {
-            courtMapper.updateStatus(courtId, 2); // 预约中
+        if (inUse) {
+            courtMapper.updateStatus(courtId, 3);
+        } else if (reservedNow) {
+            courtMapper.updateStatus(courtId, 2);
         } else {
-            courtMapper.updateStatus(courtId, 1); // 空闲
+            courtMapper.updateStatus(courtId, 1);
         }
     }
 
@@ -950,47 +1036,101 @@ public class CourtServiceImpl implements CourtService {
         if (SecurityUtils.isVenueManager()) {
             venueFilter = SecurityUtils.getCurrentUserVenueId();
         }
-        List<Court> courts = courtMapper.findAll(venueFilter, null, null, 0, 20);
+        List<Court> courts = courtMapper.findAll(venueFilter, null, null, 0, 500);
         LocalDate queryDate = parseDateOrToday(date);
         List<Map<String, Object>> result = new ArrayList<>();
+        Map<Long, OpenHours> hoursByVenue = new HashMap<>();
         for (Court court : courts) {
             Map<String, Object> item = new HashMap<>();
             item.put("courtId", court.getId());
             item.put("id", court.getId());
-            item.put("courtName", court.getCourtName() != null ? court.getCourtName() : court.getCourtCode());
-            item.put("name", court.getCourtName() != null ? court.getCourtName() : court.getCourtCode());
-
-            List<Map<String, Object>> timeSlots = new ArrayList<>();
-            List<Map<String, Object>> bookingList = courtMapper.findTodayBookingUsers(court.getId(), queryDate);
-            boolean[] busy = new boolean[24];
-            for (Map<String, Object> row : bookingList) {
-                Object statusObj = row.get("status");
-                int status = statusObj instanceof Number ? ((Number) statusObj).intValue() : 0;
-                if (status != 0 && status != 1) {
-                    int startH = parseHourFromMap(row.get("start_time"));
-                    int endH = parseHourFromMap(row.get("end_time"));
-                    if (endH <= startH) endH = startH + 1;
-                    for (int h = startH; h < endH && h < 24; h++) {
-                        busy[h] = true;
-                    }
+            String displayName = court.getCourtName() != null ? court.getCourtName() : court.getCourtCode();
+            item.put("courtName", displayName);
+            item.put("name", displayName);
+            // 场馆营业时间按场地所属场馆缓存，避免每块场地重复查库。
+            OpenHours hours;
+            if (court.getVenueId() == null) {
+                hours = OpenHours.missing();
+            } else {
+                hours = hoursByVenue.get(court.getVenueId());
+                if (hours == null) {
+                    Venue venue = venueMapper.findById(court.getVenueId());
+                    hours = openHoursResolver.resolve(venue, queryDate);
+                    hoursByVenue.put(court.getVenueId(), hours);
                 }
             }
-            int i = 0;
-            while (i < 24) {
-                String slotStatus = busy[i] ? "busy" : "free";
-                int j = i + 1;
-                while (j < 24 && busy[j] == busy[i]) j++;
+            item.put("scheduleConfigured", hours.configured());
+            if (!hours.configured()) {
+                item.put("scheduleMessage", "未配置营业时间");
+                item.put("timeSlots", List.of());
+                item.put("slots", List.of());
+                result.add(item);
+                continue;
+            }
+            item.put("openTime", hours.open().toString());
+            item.put("closeTime", hours.close().toString());
+            boolean[] busy = new boolean[24];
+            markBusyHours(busy, courtMapper.findTodayBookingUsers(court.getId(), queryDate));
+            markBusyHours(busy, courseMapper.findOccupyingSlots(court.getId(), queryDate));
+            List<Map<String, Object>> blockRows = new ArrayList<>();
+            for (var block : courtBlockMapper.findByCourtAndRange(court.getId(), queryDate, queryDate)) {
+                Map<String, Object> row = new HashMap<>();
+                row.put("start_time", block.getStartTime());
+                row.put("end_time", block.getEndTime());
+                blockRows.add(row);
+            }
+            markBusyHours(busy, blockRows);
+            List<Map<String, Object>> timeSlots = new ArrayList<>();
+            int hour = 0;
+            while (hour < 24) {
+                boolean closed = !hourOverlaps(hour, hours);
+                String slotStatus = closed ? "closed" : (busy[hour] ? "busy" : "free");
+                int next = hour + 1;
+                while (next < 24) {
+                    boolean nextClosed = !hourOverlaps(next, hours);
+                    String nextStatus = nextClosed ? "closed" : (busy[next] ? "busy" : "free");
+                    if (!nextStatus.equals(slotStatus)) {
+                        break;
+                    }
+                    next++;
+                }
                 Map<String, Object> slot = new HashMap<>();
                 slot.put("status", slotStatus);
-                slot.put("duration", j - i);
+                slot.put("duration", next - hour);
                 timeSlots.add(slot);
-                i = j;
+                hour = next;
             }
             item.put("timeSlots", timeSlots);
             item.put("slots", timeSlots);
             result.add(item);
         }
         return result;
+    }
+
+    private void markBusyHours(boolean[] busy, List<Map<String, Object>> rows) {
+        if (rows == null) {
+            return;
+        }
+        for (Map<String, Object> row : rows) {
+            Object statusObj = row.get("status");
+            if (statusObj instanceof Number && ((Number) statusObj).intValue() == 0) {
+                continue;
+            }
+            int startHour = parseHourFromMap(row.get("start_time") != null ? row.get("start_time") : row.get("startTime"));
+            int endHour = parseHourFromMap(row.get("end_time") != null ? row.get("end_time") : row.get("endTime"));
+            if (endHour <= startHour) {
+                endHour = Math.min(24, startHour + 1);
+            }
+            for (int hour = startHour; hour < endHour && hour < 24; hour++) {
+                busy[hour] = true;
+            }
+        }
+    }
+
+    private boolean hourOverlaps(int hour, OpenHours hours) {
+        LocalTime hourStart = LocalTime.of(hour, 0);
+        LocalTime hourEnd = hour == 23 ? LocalTime.MAX : LocalTime.of(hour + 1, 0);
+        return hourStart.isBefore(hours.close()) && hourEnd.isAfter(hours.open());
     }
 
     private int parseHourFromMap(Object timeObj) {
